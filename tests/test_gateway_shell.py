@@ -863,16 +863,28 @@ def test_cache_can_be_disabled(tmp_path, sink, l4_scanner):
     assert not (tmp_path / "cache").exists()
 
 
-def test_documents_fail_closed_until_the_sanitizer_exists(tmp_path, sink, l4_scanner):
+def test_documents_are_sanitized_and_forwarded_since_step_5d(tmp_path, sink, l4_scanner):
+    # Step 5D (TM-S1 to TM-S5): a request with documents no longer fails closed; the kept document reaches the
+    # target wrapped in the default D2 randomized delimiter, after the prompt. Details: tests/test_sanitizer.py.
     fake = FakeGroq()
     app = live_app(tmp_path, sink, fake, l4_scanner)
     (response,) = run_client(
-        app, ("POST", "/v1/chat", {"json": {"user_prompt": "Summarize", "aegis_context": [{"id": "d1", "source": "kb", "text": "doc"}]}})
+        app, ("POST", "/v1/chat", {"json": {"user_prompt": "Summarize", "aegis_context": [{"id": "qz-7", "source": "kb-src", "text": "doc"}]}})
     )
-    assert_uniform(response)
-    assert fake.chat_requests == []
+    assert response.status_code == 200
+    (body,) = fake.chat_requests
+    user = body["messages"][1]["content"]
+    assert user.startswith("Summarize\n\n<EXTERNAL_DATA_") and "\ndoc\n</EXTERNAL_DATA_" in user
+    # source and id are metadata, never forwarded (both hold non-hex letters, so the hex nonce cannot contain them)
+    assert "kb-src" not in user and "qz-7" not in user
     (record,) = sink.records
-    assert (record.outcome, record.blocked_by, record.target_called) == (Outcome.ERROR, "internal_error", False)
+    assert (record.outcome, record.blocked_by, record.target_called) == (Outcome.SUCCESS, None, True)
+    # The shell runs L1 and L4 only: prompt L1 (two views), document L1 (two views), the sanitizer summary, L4.
+    assert [(r.layer, r.view) for r in record.layer_results] == [
+        ("L1", "raw_view"), ("L1", "decoded_view"),
+        ("L1", "aegis_context[0].raw_view"), ("L1", "aegis_context[0].decoded_view"),
+        ("context_sanitizer", "aegis_context"), ("L4", "content"),
+    ]
 
 
 class _SlowL1:

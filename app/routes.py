@@ -12,8 +12,11 @@ Pipeline, in order:
    cascade, or IP-4 evaluate-all in the shadow modes), the TM-R3 policy, the
    target through the IP-5 response cache and the single Groq client module
    (§2.7), then L4 egress (IP-6, TM-R4) and, when enabled, the IP-10 output
-   sanitizer. Documents in `aegis_context` fail closed until the sanitizer
-   (TM-S1 to TM-S5) exists.
+   sanitizer. Documents in `aegis_context` are screened by L1 and L3 (a
+   flagged one is dropped), normalized, cleared of the delimiter family and
+   wrapped per `CONTEXT_DEFENSE_VARIANT` (TM-S1 to TM-S5, `app/sanitizer.py`)
+   after the prompt is admitted and before the message list is built; a
+   sanitizer fault fails the request closed with the uniform 503.
 
 The TM-R7 rate limit (`app/rate_limit.py`) runs before all of this, as the
 outermost middleware, so a rate-limited request never reaches this module.

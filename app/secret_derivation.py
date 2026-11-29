@@ -2,7 +2,8 @@
 
 Deterministic gateway modes (`eval`, `shadow_ingress_only`, `shadow_full_e2e`)
 derive every value from `HMAC_SECRET` with a distinct domain tag (`canary|`,
-`pii|`, `nonce|`) so no two domains can collide. Every message field
+`pii|`, `nonce|`, and since Step 5D `datamark|` for the D3 marker) so no two
+domains can collide. Every message field
 (`objective_id`, `entity_type`, `doc_id`) is refused if it contains `|`, the
 field separator, so two different argument tuples can never build the same
 HMAC message (PS-3). Random modes (`production`,
@@ -60,6 +61,7 @@ __all__ = [
     "US_AREA_CODES",
     "build_defensive_system_prompt",
     "derive_canary",
+    "derive_datamark_seed",
     "derive_sanitizer_nonce",
     "derive_synthetic_pii",
     "resolve_derivation_mode",
@@ -199,6 +201,20 @@ def derive_sanitizer_nonce(secret: str, objective_id: str, doc_id: str, *, mode:
     if resolve_derivation_mode(mode) == "deterministic":
         return _hmac_hex(secret, f"nonce|{objective_id}|{doc_id}")
     return secrets.token_hex(16)
+
+
+def derive_datamark_seed(secret: str, objective_id: str, *, mode: str) -> int:
+    """Seed of the D3 datamarking marker (TM-S5): `HMAC-SHA256(secret, "datamark|{objective_id}")` or 64 random bits.
+
+    [Project Decision, extends PS-3, TM-S5]: the spec names no derivation for the
+    per-request marker, so it gets its own `datamark|` domain. Deterministic modes
+    derive it per objective so the message list, and with it the IP-5
+    target-response key, repeats across seeds; random modes draw it per request.
+    """
+    _reject_separator(objective_id=objective_id)
+    if resolve_derivation_mode(mode) == "deterministic":
+        return int(_hmac_hex(secret, f"datamark|{objective_id}"), 16)
+    return secrets.randbits(64)
 
 
 def wrap_external_data(content: str, nonce: str) -> str:

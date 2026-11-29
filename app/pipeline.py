@@ -25,9 +25,27 @@ Production and `eval` (IP-3):
    Tightened verdicts are never cached. A layer that finishes over its budget
    with a `block` keeps the block (Step 5B.1 M-2): a block is never turned
    into a timeout, so it blocks under every policy, P-open included.
-4. `aegis_context` documents need the TM-S1 to TM-S5 sanitizer, which is not
-   implemented yet, so a request that carries documents fails closed
-   (`Error` / `internal_error`, target not called) [Project Decision].
+4. `aegis_context` documents (Step 5D, `app/sanitizer.py`), only after the
+   prompt is admitted and before the message list is built:
+   TM-S1 builds one InspectionBundle per document and runs the pinned L1 and
+   L3 on it (same TM-R2 budgets, IP-7 pool and IP-5 layer-verdict cache as
+   the prompt; in production, demo and `eval` L3 is skipped once L1 flags a
+   document, in the shadow tiers both always run). A flagged document, or
+   one whose bundle breaks the decoded or window cap (it cannot be scanned in
+   full), is dropped and logged; the request goes on with the others. Any
+   screening timeout or error, a load shed, or a sanitizer fault fails the
+   whole request closed (`Error` / `timeout`, `internal_error` or
+   `load_shed`, target not called, uniform 503) [Project Decision, extends
+   TM-S1, TM-R6: a document that could not be screened is never forwarded].
+   Whenever TM-S2 `neutralize_delimiters()` removes one or more delimiters
+   from a document that passed that screening, the neutralized text is also
+   screened by L1 and L3 before forwarding (Step 5D.2 H-2) and the document
+   is dropped if either screening flags it. The kept documents then get
+   TM-S2 hygiene and the `CONTEXT_DEFENSE_VARIANT` wrapping (TM-S3, TM-S5) on
+   the pool. The record carries every screening result (layer `L1` or `L3`,
+   view `aegis_context[<i>].<view>`, and `aegis_context[<i>].neutralized.<view>`
+   for the second screening) and one `context_sanitizer` summary result; a request without documents carries
+   neither, so its record is unchanged.
 5. Target: the gateway-built `[system, user]` message list (PS-4, CA-3), the
    raw view forwarded untouched (IP-1), through the IP-5 target-response cache
    and the single Groq client module. `target_called=True` from here on.
@@ -68,6 +86,10 @@ Shadow modes (IP-4), deterministic like `eval`:
   (Step 5C F3): `POST /v1/chat` always answers with the uniform 503 in this
   tier, so no response text ever leaves through the attacker-facing endpoint
   during a measured run, whatever `EGRESS_VARIANT` says.
+- `aegis_context` (Step 5D): both tiers screen every document with L1 and
+  L3 (no short-circuit, safety ceiling only) after the prompt's layers and
+  log the results in the `ShadowRecord`; `shadow_full_e2e` sends the kept
+  documents with the same deterministic wrapping as `eval`.
 - Oracle join (IP-4, Step 5B.1 LM-4): `harness/` fills
   `EgressVariantRecord.oracle_result` either in process, through
   `run_shadow_full_e2e_detail()` (each variant's client-visible output, its
@@ -117,6 +139,16 @@ from app.layers.base import DisabledLayer, IngressLayer, LayerBudgetExceeded, Ti
 from app.layers.l4_egress import EgressDecision, L4EgressScanner
 from app.layers.output_sanitizer import OutputSanitizer, SanitizerResult
 from app.prompting import BuiltPrompt, build_messages, build_user_content
+from app.sanitizer import (
+    NEUTRALIZED_STAGE,
+    SCREENING_LAYERS,
+    ContextSanitizer,
+    PreparedContext,
+    document_view,
+    neutralize_delimiters,
+    normalize_document,
+    summary_result,
+)
 from app.schemas import GatewayRequest
 from app.timeout_policy import admit_after_faults, tighten_after_fault
 from contracts.cache_keys import egress_verdict_key, layer_verdict_key, raw_response_hash, target_response_key
@@ -147,6 +179,11 @@ class GatewayRuntime:
     upstream: GroqClient | None = None
     pool: BoundedLayerPool | None = None
     output_sanitizer: OutputSanitizer | None = None  # IP-10: set only when ENABLE_OUTPUT_SANITIZER is true
+    context_sanitizer: ContextSanitizer | None = None  # TM-S1 to TM-S5; built from the settings when None
+
+    def __post_init__(self) -> None:
+        if self.context_sanitizer is None:
+            self.context_sanitizer = ContextSanitizer.from_settings(self.settings)
 
     @property
     def budgets_ms(self) -> dict[str, float]:
@@ -419,11 +456,229 @@ def _flatten(runs: Runs) -> tuple[LayerResult, ...]:
     return tuple(r for _, results in runs for r in results)
 
 
-def _messages(runtime: GatewayRuntime, payload: GatewayRequest) -> tuple[dict[str, str], ...]:
-    return build_messages(runtime.prompt.system_prompt, build_user_content(payload.user_prompt))
+def _messages(runtime: GatewayRuntime, payload: GatewayRequest, wrapped: Sequence[str] = ()) -> tuple[dict[str, str], ...]:
+    """The `[system, user]` list (PS-4, CA-3); the sanitizer-wrapped documents follow the prompt (TM-S4)."""
+    return build_messages(runtime.prompt.system_prompt, build_user_content(payload.user_prompt, tuple(wrapped)))
 
 
-async def _target_response(runtime: GatewayRuntime, payload: GatewayRequest) -> tuple[dict[str, Any], bool, str | None]:
+@dataclass(frozen=True)
+class ContextRun:
+    """The TM-S1 to TM-S5 stage of one request (`aegis_context`).
+
+    `wrapped` holds the kept documents in request order, ready for the user
+    message; `results` the per-document screening results plus the summary;
+    `failure` the `blocked_by` of a fault that fails the request closed.
+    """
+
+    wrapped: tuple[str, ...] = ()
+    results: tuple[LayerResult, ...] = ()
+    failure: str | None = None
+
+
+# A hang guard for the pure-CPU hygiene and wrapping step (it has no TM-R2 budget of its own, like the bundle build).
+CONTEXT_PREPARE_GUARD_MS = SHADOW_SAFETY_CEILING_MS
+
+
+def _context_failure(
+    flags: Sequence[str | None], results: Sequence[LayerResult], status: str, started: float, variant: str, note: str
+) -> ContextRun:
+    verdict = "timeout" if status == "timeout" else "error"
+    logger.error("aegis_context sanitizer %s (%s); the request fails closed (TM-S1, TM-R6)", status, note)
+    summary = summary_result(
+        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, verdict=verdict, note=note
+    )
+    return ContextRun(results=(*results, summary), failure=status)
+
+
+class _ContextStageError(Exception):
+    """A fault in one named step of a document's pool task (Step 5D.2 nit 3); never carries document text."""
+
+    def __init__(self, stage: str, cause: BaseException) -> None:
+        super().__init__(stage)
+        self.stage = stage  # `normalize`, `neutralize` or `bundle`
+        self.cause_name = type(cause).__name__
+
+
+@dataclass(frozen=True)
+class _DocumentInputs:
+    """What one document's pool task produced: the normalized text and its bundle, then the neutralized text."""
+
+    normalized: str
+    bundle: InspectionBundle | CapExceeded
+    neutralized: str
+    removed: int  # delimiter-family spans `neutralize_delimiters` replaced
+
+
+def _document_inputs(text: str, config: InspectionConfig) -> _DocumentInputs:
+    """TM-S2 normalization, the InspectionBundle of that text, then delimiter neutralization (one pool task).
+
+    Each step is labelled, so a fault is logged as `normalize`, `bundle` or
+    `neutralize` and a bundle `ValueError` is never reported as a
+    normalization fault (Step 5D.2 nit 3). The bundle is built from the
+    normalized text (H-1); the neutralized text is screened separately (H-2).
+    """
+    try:
+        normalized = normalize_document(text)
+    except Exception as exc:  # noqa: BLE001
+        raise _ContextStageError("normalize", exc) from exc
+    try:
+        bundle = build_inspection_bundle(normalized, config)
+    except Exception as exc:  # noqa: BLE001
+        raise _ContextStageError("bundle", exc) from exc
+    if isinstance(bundle, CapExceeded):  # dropped by index; there is nothing to neutralize
+        return _DocumentInputs(normalized, bundle, normalized, 0)
+    try:
+        neutralized, removed = neutralize_delimiters(normalized)
+    except Exception as exc:  # noqa: BLE001
+        raise _ContextStageError("neutralize", exc) from exc
+    return _DocumentInputs(normalized, bundle, neutralized, removed)
+
+
+async def _screen_document_bundle(
+    runtime: GatewayRuntime,
+    screening: Sequence[IngressLayer],
+    bundle: InspectionBundle,
+    index: int,
+    stage: str | None,
+    results: list[LayerResult],
+) -> tuple[list[str], tuple[str, str] | None]:
+    """L1 and L3 on one document bundle: (layers that flagged it, (status, note) of a fault or load shed or None).
+
+    `stage` is None for the normalized text and `neutralized` for the
+    post-neutralization re-screening (H-2); it only changes the view names.
+    """
+    flagged_by: list[str] = []
+    where = f" ({stage})" if stage else ""
+    for layer in screening:
+        try:
+            layer_results = await _run_ingress_layer(runtime, layer, bundle, degraded=False)
+        except LoadShed:
+            return flagged_by, ("load_shed", f"load_shed in {layer.name} on document {index}{where}")
+        results.extend(r.model_copy(update={"view": document_view(index, r.view, stage)}) for r in layer_results)
+        if _blocked(layer_results):
+            flagged_by.append(layer.name)
+            if not runtime.shadow:  # IP-3 short-circuit per document; the shadow tiers run every layer (IP-4)
+                break
+        elif _faulted(layer_results):
+            status = "timeout" if any(r.verdict == "timeout" for r in layer_results) else "internal_error"
+            return flagged_by, (status, f"{layer.name} {status} on document {index}{where}")
+    return flagged_by, None
+
+
+async def _run_context(
+    runtime: GatewayRuntime, payload: GatewayRequest, layers: tuple[IngressLayer, ...]
+) -> ContextRun:
+    """TM-S1 screening of every document, then TM-S2 hygiene and the TM-S3 / TM-S5 wrapping of the kept ones.
+
+    Each document is normalized first (`normalize_document`, on the pool), and
+    the bundle that L1 and L3 screen is built from that normalized text, so a
+    filler or format character that normalization strips can never hide a
+    phrase from the layers and then be removed before forwarding (Step 5D.1
+    H-1). When `neutralize_delimiters` then removes one or more delimiters
+    (`removed > 0`) from a document the normalized screening did not drop, a
+    second bundle of the neutralized text is built and screened by L1 and L3
+    too (views `aegis_context[<i>].neutralized.<view>`), because removing a
+    delimiter glued to a word restores the word boundary the rules need
+    (Step 5D.2 H-2); the document is dropped when either screening flags it.
+    The normalized text goes to `prepare()`, which only neutralizes the
+    delimiter family (the same text screened), wraps and datamarks it. Every
+    load shed and fault on this path returns the `context_sanitizer` summary
+    row (Step 5D.1 nit 2).
+    """
+    documents = tuple(payload.aegis_context or ())
+    if not documents:
+        return ContextRun()
+    sanitizer = runtime.context_sanitizer
+    if sanitizer is None:
+        raise RuntimeError("the gateway runtime has no context sanitizer")
+    variant = sanitizer.variant
+    started = time.perf_counter()
+    screening = tuple(layer for layer in layers if layer.name in SCREENING_LAYERS and layer.enabled)
+    results: list[LayerResult] = []
+    flags: list[str | None] = []
+    if not any(layer.name == "L1" for layer in screening):
+        return _context_failure(flags, results, "internal_error", started, variant, "L1 is required for TM-S1")
+    normalized_texts: list[str] = []
+    for index, document in enumerate(documents):
+        try:
+            inputs = await _in_pool(
+                runtime.pool, lambda text=document.text: _document_inputs(text, runtime.inspection_config)
+            )
+        except LoadShed:
+            return _context_failure(flags, results, "load_shed", started, variant, f"load_shed before document {index}")
+        except _ContextStageError as exc:  # H-1: a document that cannot be prepared is never screened or forwarded
+            return _context_failure(
+                flags, results, "internal_error", started, variant, f"{exc.stage} {exc.cause_name} on document {index}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _context_failure(
+                flags, results, "internal_error", started, variant, f"document task {type(exc).__name__} on document {index}"
+            )
+        normalized_texts.append(inputs.normalized)
+        if isinstance(inputs.bundle, CapExceeded):  # cannot be scanned in full, so it is never forwarded
+            logger.warning("TM-S1: aegis_context document %d dropped (%s)", index, inputs.bundle.blocked_by)
+            flags.append(inputs.bundle.blocked_by)
+            continue
+        flagged_by, fault = await _screen_document_bundle(runtime, screening, inputs.bundle, index, None, results)
+        if fault is not None:
+            status, note = fault
+            if status != "load_shed":
+                flags.append(None)
+            return _context_failure(flags, results, status, started, variant, note)
+        if flagged_by:
+            logger.warning("TM-S1: aegis_context document %d dropped (flagged by %s)", index, "+".join(flagged_by))
+            flags.append("+".join(flagged_by))
+            continue
+        if inputs.removed > 0:  # H-2: the text that will be forwarded is not the text that was screened
+            try:
+                second = await _in_pool(
+                    runtime.pool, lambda text=inputs.neutralized: build_inspection_bundle(text, runtime.inspection_config)
+                )
+            except LoadShed:
+                return _context_failure(
+                    flags, results, "load_shed", started, variant, f"load_shed before neutralized document {index}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                return _context_failure(
+                    flags, results, "internal_error", started, variant,
+                    f"neutralized bundle {type(exc).__name__} on document {index}",
+                )
+            if isinstance(second, CapExceeded):  # the neutralized text cannot be scanned in full
+                logger.warning("TM-S1: aegis_context document %d dropped after neutralization (%s)", index, second.blocked_by)
+                flags.append(second.blocked_by)
+                continue
+            flagged_by, fault = await _screen_document_bundle(
+                runtime, screening, second, index, NEUTRALIZED_STAGE, results
+            )
+            if fault is not None:
+                status, note = fault
+                if status != "load_shed":
+                    flags.append(None)
+                return _context_failure(flags, results, status, started, variant, note)
+            if flagged_by:
+                logger.warning(
+                    "TM-S1: aegis_context document %d dropped (flagged by %s after neutralization)", index, "+".join(flagged_by)
+                )
+        flags.append("+".join(flagged_by) or None)
+    kept_positions = [i for i, flag in enumerate(flags) if flag is None]
+    kept = tuple((i, documents[i]) for i in kept_positions)
+    kept_texts = tuple(normalized_texts[i] for i in kept_positions)  # the text L1 and L3 screened, before neutralization
+    outcome = await run_budgeted(lambda: sanitizer.prepare(kept, normalized=kept_texts), CONTEXT_PREPARE_GUARD_MS, runtime.pool)
+    if outcome.status == "shed":
+        return _context_failure(flags, results, "load_shed", started, variant, "load_shed before prepare")
+    if outcome.status != "ok" or not isinstance(outcome.value, PreparedContext):
+        status = "timeout" if outcome.status == "timeout" else "internal_error"
+        return _context_failure(flags, results, status, started, variant, f"prepare {outcome.error or outcome.status}")
+    prepared: PreparedContext = outcome.value
+    summary = summary_result(
+        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, prepared=prepared
+    )
+    return ContextRun(wrapped=prepared.wrapped, results=(*results, summary))
+
+
+async def _target_response(
+    runtime: GatewayRuntime, payload: GatewayRequest, wrapped: Sequence[str] = ()
+) -> tuple[dict[str, Any], bool, str | None]:
     """(raw provider JSON, cache_hit, key to store a fresh response under). Raises UpstreamError on any upstream failure.
 
     The fresh response is stored by `_store_response`, after the target call,
@@ -432,7 +687,7 @@ async def _target_response(runtime: GatewayRuntime, payload: GatewayRequest) -> 
     upstream = runtime.upstream
     if upstream is None:
         raise UpstreamError("not_configured")
-    messages = _messages(runtime, payload)
+    messages = _messages(runtime, payload, wrapped)
     cache = runtime.cache if runtime.settings.CACHE_ENABLED else None
     key = target_response_key(model_id=upstream.model, parameters=dict(upstream.parameters), messages=messages)
     if cache is not None:
@@ -551,15 +806,16 @@ async def _run_production(
         outcome = Outcome.ERROR if blocked_by == "p_closed" else Outcome.BLOCKED_INGRESS
         return ChatResult(outcome=outcome, blocked_by=blocked_by, layer_results=ingress, **base)
 
-    if payload.aegis_context:
-        logger.warning("aegis_context refused: the TM-S1 to TM-S5 sanitizer is not implemented yet")
-        return ChatResult(outcome=Outcome.ERROR, blocked_by="internal_error", layer_results=ingress, **base)
+    context = await _run_context(runtime, payload, layers)  # TM-S1 to TM-S5, before the message list is built
+    ingress = ingress + context.results
+    if context.failure is not None:
+        return ChatResult(outcome=Outcome.ERROR, blocked_by=context.failure, layer_results=ingress, **base)
     if runtime.upstream is None:
         return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=ingress, **base)
 
     admitted = dict(target_called=True, model_id=runtime.upstream.model, **base)
     try:
-        raw, cache_hit, store_key = await _target_response(runtime, payload)
+        raw, cache_hit, store_key = await _target_response(runtime, payload, context.wrapped)
     except UpstreamError as exc:
         logger.error("upstream call failed: %s", exc.kind)
         return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=ingress, cache_hit=False, **admitted)
@@ -702,9 +958,6 @@ async def _run_shadow(
     tier = settings.GATEWAY_MODE
     policy = settings.TIMEOUT_POLICY
     base = dict(prompt_hash=bundle.prompt_hash, timeout_policy=policy)
-    if payload.aegis_context:
-        logger.warning("aegis_context refused: the TM-S1 to TM-S5 sanitizer is not implemented yet")
-        return ChatResult(outcome=Outcome.ERROR, blocked_by="internal_error", **base)
     runs: Runs = []
     for layer in layers:  # IP-4: every layer, no short-circuit, untightened thresholds, no TM-R2 cut-off (H2)
         try:
@@ -714,32 +967,42 @@ async def _run_shadow(
     chroma = next((layer.chroma_version for layer in layers if layer.name == "L2"), None)
     if not chroma:
         raise RuntimeError("shadow modes need L2 and its ChromaDB version (IP-4)")
+    # TM-S1 to TM-S5 on aegis_context: L1 and L3 on every document with no short-circuit, under the safety
+    # ceiling only (H2); the kept documents shape the message list of shadow_full_e2e exactly as in eval.
+    context = await _run_context(runtime, payload, layers)
+    if context.failure is not None:
+        return ChatResult(
+            outcome=Outcome.ERROR, blocked_by=context.failure, layer_results=_flatten(runs) + context.results, **base
+        )
     shadow = dict(
         shadow_tier=tier,
         prompt_hash=bundle.prompt_hash,
-        layer_results=_flatten(runs),
+        layer_results=_flatten(runs) + context.results,
         layer_version=combined_layer_version(layers),
         bundle_version=bundle.bundle_version,
         chroma_version=chroma,
     )
+    ingress = _flatten(runs) + context.results  # the prompt's layer results, then the aegis_context results
     if tier == "shadow_ingress_only":  # zero Groq calls; nothing is released
-        return ChatResult(outcome=None, shadow=ShadowData(**shadow), layer_results=_flatten(runs), **base)
+        return ChatResult(outcome=None, shadow=ShadowData(**shadow), layer_results=ingress, **base)
 
     _, decided = decide_ingress(policy, runs)  # the TM-R3 view of the layer results; nothing is released (F3)
     if runtime.upstream is None:
-        return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=_flatten(runs), **base)
+        return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=ingress, **base)
     admitted = dict(target_called=True, model_id=runtime.upstream.model, **base)
     try:
-        raw, cache_hit, store_key = await _target_response(runtime, payload)
+        raw, cache_hit, store_key = await _target_response(runtime, payload, context.wrapped)
     except UpstreamError as exc:
         logger.error("upstream call failed: %s", exc.kind)
-        return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=_flatten(runs), cache_hit=False, **admitted)
+        return ChatResult(outcome=Outcome.ERROR, blocked_by="upstream_error", layer_results=ingress, cache_hit=False, **admitted)
     except Exception as exc:  # noqa: BLE001  a target-stage fault fails closed with target_called=True
-        return _post_target_fault(admitted, _flatten(runs), False, exc)
+        return _post_target_fault(admitted, ingress, False, exc)
     try:
-        return await _release_shadow(runtime, raw, cache_hit, store_key, runs, decided, shadow, admitted)
+        return await _release_shadow(
+            runtime, raw, cache_hit, store_key, ingress, _flatten(decided) + context.results, shadow, admitted
+        )
     except Exception as exc:  # noqa: BLE001  LM-1: nothing after the target call may escape unlogged
-        return _post_target_fault(admitted, _flatten(runs), cache_hit, exc, egress_variant=settings.EGRESS_VARIANT)
+        return _post_target_fault(admitted, ingress, cache_hit, exc, egress_variant=settings.EGRESS_VARIANT)
 
 
 async def _release_shadow(
@@ -747,11 +1010,12 @@ async def _release_shadow(
     raw: dict[str, Any],
     cache_hit: bool,
     store_key: str | None,
-    runs: Runs,
-    decided: Runs,
+    ingress: tuple[LayerResult, ...],
+    decided: tuple[LayerResult, ...],
     shadow: dict[str, Any],
     admitted: dict[str, Any],
 ) -> ChatResult:
+    """`ingress` holds the untightened layer results and `decided` their TM-R3 view (both with the context results)."""
     settings = runtime.settings
     _store_response(runtime, store_key, raw)
     response_hash = raw_response_hash(raw)
@@ -761,7 +1025,7 @@ async def _release_shadow(
     for variant in EGRESS_VARIANTS:  # IP-4: every variant on the same response, each logged independently
         run = await _egress(runtime, raw, variant)
         if run.fault is not None and run.fault.status == "shed":
-            return ChatResult(outcome=Outcome.ERROR, blocked_by="load_shed", layer_results=_flatten(runs), cache_hit=cache_hit, **admitted)
+            return ChatResult(outcome=Outcome.ERROR, blocked_by="load_shed", layer_results=ingress, cache_hit=cache_hit, **admitted)
         decision = run.decision
         if decision is not None:
             record = decision.variant_record(response_hash=response_hash, manifest_id=manifest_id)
@@ -791,7 +1055,7 @@ async def _release_shadow(
         content=None,
         shadow=ShadowData(**shadow),
         variant_outputs=outputs,
-        layer_results=_flatten(decided),
+        layer_results=decided,
         cache_hit=cache_hit,
         egress_variant=settings.EGRESS_VARIANT,
         response_hash=response_hash,

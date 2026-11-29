@@ -11,7 +11,7 @@ record) come last in the system prompt. Nonce-wrapped `<EXTERNAL_DATA_{nonce}>`
 documents travel in the user message after the system prompt.
 
 The wrapping itself (TM-S1, TM-S2 normalization and delimiter escaping, D0 to
-D3) belongs to the sanitizer (`app/sanitizer.py`, W6); `build_user_content`
+D3) belongs to the sanitizer (`app/sanitizer.py`, Step 5D); `build_user_content`
 only fixes where already-wrapped documents go.
 """
 

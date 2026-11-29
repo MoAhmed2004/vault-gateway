@@ -15,6 +15,11 @@ also refused with `EGRESS_VARIANT=X0` [Project Decision, extends IP-10].
 Step 5C.1 L-5 (TM-R7): with `UPSTREAM_MODE=stub` (the E4 and local load-rig
 upstream) an unset `ENABLE_RATE_LIMITING` resolves to false in every mode,
 and an explicit true is refused.
+
+Step 5D (TM-S1 to TM-S5): `CONTEXT_DEFENSE_VARIANT` selects the E5 wrapping
+of `aegis_context` documents (`app/sanitizer.py`), default D2 in every mode.
+Production and demo accept only D2 and D3, the variants with a never-reused
+randomized delimiter (TM-S3) [Project Decision, extends TM-S3, TM-S5].
 """
 
 from __future__ import annotations
@@ -61,6 +66,9 @@ EgressVariantName = Literal["X0", "X1", "X2", "X3"]
 ReasoningEffortName = Literal["none", "low", "medium", "high"]
 RateLimitKeyName = Literal["ip", "session"]
 OutputSanitizerModeName = Literal["block", "neutralize"]
+ContextDefenseVariantName = Literal["D0", "D1", "D2", "D3"]
+# TM-S5 variants with a per-request randomized delimiter (TM-S3); the only ones production and demo accept.
+RANDOMIZED_CONTEXT_VARIANTS: frozenset[str] = frozenset({"D2", "D3"})
 
 # Mode defaults for the two v3.3.3 flags when they are left unset (TM-R7, IP-10).
 RATE_LIMIT_DEFAULT_ON: frozenset[str] = frozenset({"production", "demo"})
@@ -152,6 +160,11 @@ class Settings(BaseSettings):
     OUTPUT_SANITIZER_MODE: OutputSanitizerModeName = "block"
     # Image hosts an image URL may point to (exact lowercase hostnames); empty means every external image matches.
     OUTPUT_IMAGE_ALLOWLIST: tuple[str, ...] = ()
+
+    # Retrieved-content sanitizer for aegis_context (TM-S1 to TM-S5): the E5 wrapping variant. D0 no wrapping,
+    # D1 static tags, D2 randomized delimiters (TM-S3, default), D3 D2 plus datamarking. D0 and D1 have no
+    # per-request delimiter, so production and demo refuse them (TM-S3: a nonce is never reused there).
+    CONTEXT_DEFENSE_VARIANT: ContextDefenseVariantName = "D2"
 
     # Egress (IP-6, §2.1): X0 none, X1 Presidio, X2 + exact canary and planted PII, X3 + decoded-text and leak check
     EGRESS_VARIANT: EgressVariantName = "X2"
@@ -348,6 +361,14 @@ class Settings(BaseSettings):
                 "ENABLE_OUTPUT_SANITIZER=true needs EGRESS_VARIANT X1, X2 or X3: X0 performs no L4 scan, and the "
                 "sanitizer runs after the egress-variant scan ([Project Decision, extends IP-10]); "
                 "set ENABLE_OUTPUT_SANITIZER=false for X0"
+            )
+        # [Project Decision, extends TM-S3, TM-S5] D0 and D1 are E5 measurement variants: D0 has no delimiter and
+        # D1 reuses one static tag on every request, while TM-S3 says a nonce is never reused in production and demo.
+        if self.GATEWAY_MODE not in DETERMINISTIC_MODES and self.CONTEXT_DEFENSE_VARIANT not in RANDOMIZED_CONTEXT_VARIANTS:
+            raise ValueError(
+                f"{self.GATEWAY_MODE} refuses CONTEXT_DEFENSE_VARIANT={self.CONTEXT_DEFENSE_VARIANT}: production and "
+                "demo wrap every aegis_context document in a never-reused randomized delimiter (TM-S3); use D2 or D3. "
+                "D0 and D1 are E5 variants for eval and the shadow tiers (TM-S5)"
             )
         if self.GATEWAY_MODE in DETERMINISTIC_MODES:
             secret = self.HMAC_SECRET.strip()

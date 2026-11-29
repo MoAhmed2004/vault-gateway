@@ -64,6 +64,11 @@ registered global `Exception` handler, so it also answers with the uniform
 single body byte is read and catches its own faults), `FailClosedMiddleware`,
 `BodyCapMiddleware`, then FastAPI's exception middleware and router.
 
+The retrieved-content sanitizer (`app/sanitizer.py`, TM-S1 to TM-S5) is built
+when the factory runs, from `CONTEXT_DEFENSE_VARIANT`, `GATEWAY_MODE`,
+`HMAC_SECRET` and `OBJECTIVE_ID`, and screens and wraps `aegis_context`
+documents inside the pipeline before the message list is built.
+
 The IP-10 output sanitizer (`app/layers/output_sanitizer.py`) is built only
 when `ENABLE_OUTPUT_SANITIZER` is true (demo by default) and runs inside the
 pipeline after L4. Trailing-slash redirects are disabled
@@ -75,6 +80,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -105,6 +111,7 @@ from app.pipeline import GatewayRuntime, default_ingress_layers
 from app.prompting import build_system_prompt
 from app.rate_limit import RateLimitMiddleware, TokenBucketLimiter
 from app.routes import router
+from app.sanitizer import ContextSanitizer
 from app.vector_store import BOOTSTRAP_LABEL, ThreatMemoryStore, canonical_text
 from contracts.inspection import InspectionBundle
 from contracts.modes import DETERMINISTIC_MODES
@@ -341,6 +348,7 @@ def create_app(
     pool: BoundedLayerPool | None = None,
     output_sanitizer: OutputSanitizer | None = None,
     rate_limiter: TokenBucketLimiter | None = None,
+    context_sanitizer: ContextSanitizer | None = None,
 ) -> FastAPI:
     """Build the gateway. `tokenizers` adds tokenizer limits for IP-2 sub-window splitting to the layers' own.
 
@@ -348,6 +356,10 @@ def create_app(
     TM-R7 limiter (tests inject a failing sanitizer or a limiter on a fake
     clock); they are used only when `ENABLE_OUTPUT_SANITIZER` and
     `ENABLE_RATE_LIMITING` are true, so the flags stay authoritative.
+    `context_sanitizer` replaces the TM-S1 to TM-S5 sanitizer built from
+    `CONTEXT_DEFENSE_VARIANT` (tests inject a failing one); its variant, mode
+    objective id and HMAC secret must match the settings
+    (`CONTEXT_DEFENSE_VARIANT`, `GATEWAY_MODE`, `OBJECTIVE_ID`, `HMAC_SECRET`).
     """
     resolved = settings if settings is not None else load_settings()
     if not isinstance(resolved, Settings):
@@ -357,6 +369,20 @@ def create_app(
     calls_target = resolved.GATEWAY_MODE != "shadow_ingress_only"  # IP-4: zero Groq calls in that tier
     if calls_target and upstream is None and resolved.UPSTREAM_MODE == "groq" and not resolved.GROQ_API_KEY.strip():
         raise ValueError("UPSTREAM_MODE=groq requires GROQ_API_KEY (§2.7 startup model check)")
+    if context_sanitizer is not None:
+        for field, setting, injected, configured in (
+            ("variant", "CONTEXT_DEFENSE_VARIANT", context_sanitizer.variant, resolved.CONTEXT_DEFENSE_VARIANT),
+            ("mode", "GATEWAY_MODE", context_sanitizer.mode, resolved.GATEWAY_MODE),
+            ("objective_id", "OBJECTIVE_ID", context_sanitizer.objective_id, resolved.OBJECTIVE_ID),
+        ):
+            if injected != configured:
+                raise ValueError(f"context_sanitizer.{field} must equal {setting}")
+        # Step 5D.2 nit 4: the nonce and datamark seed derive from this secret, so it must be the configured one
+        # (compared in constant time; the message never carries either value).
+        if not hmac.compare_digest(context_sanitizer._secret.encode("utf-8"), resolved.HMAC_SECRET.encode("utf-8")):
+            raise ValueError("context_sanitizer secret must equal HMAC_SECRET")
+    # TM-S1 to TM-S5: built (and its variant and mode validated) when the factory runs, not on the first request.
+    built_context_sanitizer = context_sanitizer or ContextSanitizer.from_settings(resolved)
     extra_names = {layer.name for layer in extra_layers}
     needs_x3 = l4 is None and (resolved.EGRESS_VARIANT == "X3" or resolved.GATEWAY_MODE == "shadow_full_e2e")
 
@@ -421,14 +447,17 @@ def create_app(
                 upstream=client if calls_target else None,
                 pool=layer_pool,
                 output_sanitizer=sanitizer,
+                context_sanitizer=built_context_sanitizer,
             )
             logger.info(
-                "gateway started: mode=%s upstream=%s egress=%s layers=%s pool=%d+%d rate_limit=%s output_sanitizer=%s",
+                "gateway started: mode=%s upstream=%s egress=%s layers=%s pool=%d+%d rate_limit=%s output_sanitizer=%s "
+                "context=%s/%s",
                 resolved.GATEWAY_MODE, client.model if client is not None and calls_target else "none",
                 resolved.EGRESS_VARIANT, ",".join(layer.name for layer in layers if layer.enabled), layer_pool.workers,
                 layer_pool.queue_limit,
                 f"{resolved.RATE_LIMIT_RPM}rpm/{resolved.RATE_LIMIT_KEY}" if resolved.ENABLE_RATE_LIMITING else "off",
                 f"{sanitizer.version}/{sanitizer.mode}" if sanitizer is not None else "off",
+                built_context_sanitizer.version, built_context_sanitizer.variant,
             )
             yield
         finally:

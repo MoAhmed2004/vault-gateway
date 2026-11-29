@@ -43,7 +43,9 @@ from app.layers.output_sanitizer import (
     FAMILIES,
     OUTPUT_SANITIZER_VERSION,
     PATTERNS,
+    _LONGEST_IMAGE_TAG,
     OutputSanitizer,
+    TagChains,
     matching_form,
     structure_form,
     url_host,
@@ -1198,6 +1200,16 @@ def test_b3_a_long_inner_name_is_not_an_image_start(block):
     # The inner name is kept only up to the longest image element name; a longer one cannot be an image element.
     content = "<x<imgxxxxxxxxxxxxx src=//attacker.example/p.png>"
     assert (block.check(content).verdict, block.check(content).families) == ("allow", ())
+    # Step 5C.5 N-1: the `_LONGEST_IMAGE_TAG` cutoff itself is exercised. The inner start at offset 2 is indexed,
+    # but its stored name is truncated to "" because "imgxxxxxxxxxxxxx" is longer than any image element name.
+    chains = TagChains(content, content)
+    assert len("imgxxxxxxxxxxxxx") > _LONGEST_IMAGE_TAG
+    assert [(start, name) for start, _boundary, name in chains.starts] == [(0, "x<imgxxxxxxxxxxxxx"), (2, "")]
+    assert chains.starts[1][2] == ""
+    # Control: a name at most `_LONGEST_IMAGE_TAG` long is kept, so the cutoff (not the indexing) made the "".
+    short = "<x<img src=//attacker.example/p.png>"
+    assert TagChains(short, short).starts[1][2] == "img"
+    assert block.check(short).verdict == "block"
 
 
 @pytest.mark.parametrize("content", [
