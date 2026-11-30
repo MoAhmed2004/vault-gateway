@@ -13,5 +13,9 @@ chromadb
 onnxruntime
 tokenizers
 psutil
+# Step 5E: offline INT8 quantization only (scripts/quantize_models.py through onnxruntime.quantization);
+# never imported by app/ at serving time, which runs the quantized graphs with onnxruntime alone.
+# Pinned (Step 5E.1 N-3, like faker): the PINNED_INT8 hashes in scripts/quantize_models.py depend on this exact version.
+onnx==1.23.2
 pytest
 pytest-asyncio

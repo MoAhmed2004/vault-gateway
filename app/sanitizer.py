@@ -56,7 +56,18 @@ TM-S2 details [Project Decision, extends TM-S2]:
   (`<EXTERNAL DATA`, `<EXTERNAL-DATA`, `<EXTERNALDATA`), look-alike opening
   brackets that NFKC does not fold (`LT_LOOKALIKES`, such as U+2039, U+3008,
   U+27E8) and Cyrillic or Greek letters that look like the Latin ones
-  (`LETTER_LOOKALIKES`, such as U+0415 for `E`). The whole matched span, from
+  (`LETTER_LOOKALIKES`, such as U+0415 for `E`). Step 5D.2 N-1: the fold
+  also maps the composed brackets U+226E and U+226F (what NFKC makes of
+  `<` or `>` followed by U+0338) back to `<` and `>`, and then every
+  combining mark (categories `Mn` and `Me`, such as U+0301, U+0300, U+20D2,
+  U+0338, U+0489, and since Step 5E.1 N-2 the spacing marks `Mc`, such as
+  U+0903) to the sentinel `\\x01`, and every precomposed letter whose
+  NFD is an ASCII base letter (after `LETTER_LOOKALIKES`) plus marks, which
+  whole-text NFKC produces from a letter and a mark (U+00C9), to that base,
+  one character for one; the family
+  allows a possessive run of sentinels after `<`, around `/`, between the two
+  words and between every letter, so a mark glued anywhere into the
+  delimiter cannot hide it. The whole matched span, from
   the bracket through `DATA`, is replaced by `DELIMITER_REPLACEMENT`, which
   holds no bracket, no `&` and neither word, so the replacement can never
   form a new match and one pass is idempotent. The result is checked again
@@ -115,6 +126,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal, get_args
 
 from app.inspection import normalize_text
@@ -161,12 +173,37 @@ LETTER_LOOKALIKES = {
     "\u04cf": "l", "\u03b9": "l", "\u01c0": "l", "\u0269": "l",  # palochka, Greek iota, dental click, iota
     "\u0501": "d",  # Cyrillic komi de
 }
+# Step 5D.2 N-1: brackets that NFKC composes with a combining overlay. `<` + U+0338 is canonically U+226E (and
+# `>` + U+0338 is U+226F), so the whole-text NFKC of normalize_document() turns `≮/EXTERNAL_DATA` into a
+# character that is not `<`; folding them back keeps that spelling inside the family.
+COMPOSED_BRACKETS = {"≮": "<", "≯": ">"}
 _CONFUSABLES = str.maketrans(
     {**{ch: "<" for ch in LT_LOOKALIKES}, **{ch: "/" for ch in SLASH_LOOKALIKES},
-     **{ch: "-" for ch in DASH_LOOKALIKES}, **LETTER_LOOKALIKES}
+     **{ch: "-" for ch in DASH_LOOKALIKES}, **LETTER_LOOKALIKES, **COMPOSED_BRACKETS}
 )
-# On the casefolded, confusable-folded matching form. Possessive runs keep the scan linear.
-DELIMITER_FAMILY = re.compile(r"<[\s/]*+external[\s_\-]*+data")
+# Step 5D.2 N-1: after the confusable fold every combining mark (categories Mn, Me and, since Step 5E.1 N-2, the
+# spacing marks Mc such as U+0903) becomes this sentinel, one
+# character for one, so a mark glued to the bracket, the slash or a letter (`<́/EXTERNAL_DATA`,
+# `</̀EXTERNAL_DATA`, `<⃒/...`, `<҉/...`) cannot break the match. The sentinel is a control
+# character that no fold produces; a literal one in a document is treated as a mark too (stricter, never looser).
+COMBINING_MARK_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
+MARK_SENTINEL = "\x01"
+# A character whose NFD is a base letter followed only by combining marks folds to that base (after
+# LETTER_LOOKALIKES) when the base is an ASCII letter: U+00C9 to "e", U+0451 (Cyrillic io) to "e".
+PRECOMPOSED_LETTERS = "nfd-base-letter-plus-marks-to-ascii-base"
+_MARKS = r"\x01*+"
+
+
+def _spaced(word: str) -> str:
+    """`word` with a possessive run of mark sentinels allowed between its letters."""
+    return _MARKS.join(re.escape(letter) for letter in word)
+
+
+# On the casefolded, confusable-folded, mark-folded matching form. Possessive runs keep the scan linear: every run
+# is followed by a literal character, so a start position never rescans a run (80 KB mark floods stay linear).
+DELIMITER_FAMILY = re.compile(
+    r"<[\s/\x01]*+" + _spaced("external") + r"[\s_\-\x01]*+" + _spaced("data")
+)
 
 # D3 markers: symbols, never whitespace, a letter, a digit, Cf, or a character of the delimiter family.
 DATAMARK_ALPHABET: tuple[str, ...] = ("^", "~", "\u00a7", "\u00b6", "\u00a6", "\u2021", "\u00a4", "\u2022")
@@ -216,6 +253,10 @@ def sanitizer_fingerprint(variant: str) -> str:
             "slash_lookalikes": SLASH_LOOKALIKES,
             "dash_lookalikes": DASH_LOOKALIKES,
             "letter_lookalikes": sorted(LETTER_LOOKALIKES.items()),
+            "composed_brackets": sorted(COMPOSED_BRACKETS.items()),
+            "combining_mark_categories": sorted(COMBINING_MARK_CATEGORIES),
+            "mark_sentinel": MARK_SENTINEL,
+            "precomposed_letters": PRECOMPOSED_LETTERS,
             "zero_width_extra": sorted(ZERO_WIDTH_EXTRA),
             "static_tag": STATIC_TAG_ID,
             "datamark_alphabet": list(DATAMARK_ALPHABET),
@@ -242,10 +283,35 @@ def normalize_document(text: str) -> str:
     raise RuntimeError("document normalization did not converge")  # fail closed (TM-R6)
 
 
+@lru_cache(maxsize=8192)
+def _fold_mark_char(ch: str) -> str:
+    if ch < "\x80":
+        return ch
+    if unicodedata.category(ch) in COMBINING_MARK_CATEGORIES:
+        return MARK_SENTINEL
+    decomposed = unicodedata.normalize("NFD", ch)
+    if len(decomposed) > 1 and all(unicodedata.category(c) in COMBINING_MARK_CATEGORIES for c in decomposed[1:]):
+        base = decomposed[0].casefold()
+        base = LETTER_LOOKALIKES.get(base, base)
+        if len(base) == 1 and base.isascii() and base.isalpha():
+            return base  # a letter plus marks that NFKC precomposed (E + U+0301 is U+00C9): its ASCII base letter
+    return ch
+
+
+def fold_marks(text: str) -> str:
+    """Combining marks (Mn, Mc, Me) to `MARK_SENTINEL` and precomposed letter-plus-mark characters to their base letter.
+
+    One character for one (Step 5D.2 N-1): whole-text NFKC composes `E` + U+0301 into U+00C9, so the mark
+    cannot be seen as a separate character any more; folding the precomposed letter to its base (`PRECOMPOSED_LETTERS`)
+    keeps `<` + `/` + U+00C9 + `XTERNAL_DATA` inside the family exactly like the uncomposed spelling.
+    """
+    return "".join(_fold_mark_char(ch) for ch in text)
+
+
 def delimiter_spans(text: str) -> list[tuple[int, int]]:
     """Source spans in `text` of every delimiter-family occurrence (TM-S2), in order and non-overlapping."""
     form, spans = matching_form(text)
-    folded = form.translate(_CONFUSABLES)
+    folded = fold_marks(form.translate(_CONFUSABLES))
     if len(folded) != len(form):
         raise RuntimeError("the confusable fold must map one character to one character")
     found: list[tuple[int, int]] = []
@@ -368,7 +434,11 @@ class ContextSanitizer:
         return derive_sanitizer_nonce(self._secret, self.objective_id, doc_id, mode=self.mode)
 
     def prepare(
-        self, documents: Sequence[tuple[int, ContextDocument]], *, normalized: Sequence[str] | None = None
+        self,
+        documents: Sequence[tuple[int, ContextDocument]],
+        *,
+        normalized: Sequence[str] | None = None,
+        neutralized: Sequence[str] | None = None,
     ) -> PreparedContext:
         """Neutralize and wrap the kept `(index, document)` pairs in order.
 
@@ -380,9 +450,18 @@ class ContextSanitizer:
         the pipeline also screens the neutralized text with L1 and L3 before
         calling this method (Step 5D.2 H-2). Without `normalized`, each
         document is normalized here.
+
+        `neutralized` (Step 5D.2 nit 5, defense in depth), when given, holds
+        the neutralized text the pipeline screened for each pair (equal to the
+        normalized text when nothing was removed). The neutralization here
+        must reproduce it exactly; any difference raises `RuntimeError`, so
+        the request fails closed with the uniform 503 before the target is
+        called and a text that was never screened can never be wrapped.
         """
         if normalized is not None and len(normalized) != len(documents):
             raise ValueError("prepare() needs one normalized text per document")
+        if neutralized is not None and (normalized is None or len(neutralized) != len(documents)):
+            raise ValueError("prepare() needs one screened neutralized text per document, with the normalized texts")
         cleaned: list[tuple[int, ContextDocument, str, bool, int]] = []
         for position, (index, document) in enumerate(documents):
             if not isinstance(document, ContextDocument):
@@ -394,6 +473,8 @@ class ContextSanitizer:
                 if not isinstance(screened, str) or normalize_document(screened) != screened:
                     raise RuntimeError("a pre-normalized document is not a normalization fixed point")
             text, removed = neutralize_delimiters(screened)
+            if neutralized is not None and text != neutralized[position]:
+                raise RuntimeError("the neutralized text differs from the screened neutralized text (nit 5, fail closed)")
             cleaned.append((index, document, text, screened != document.text, removed))
         marker = None
         if self.variant == "D3":

@@ -20,6 +20,20 @@ Step 5D (TM-S1 to TM-S5): `CONTEXT_DEFENSE_VARIANT` selects the E5 wrapping
 of `aegis_context` documents (`app/sanitizer.py`), default D2 in every mode.
 Production and demo accept only D2 and D3, the variants with a never-reused
 randomized delimiter (TM-S3) [Project Decision, extends TM-S3, TM-S5].
+
+Step 5E (TM-R2, IP-7): `MINILM_MODEL_PRECISION` and `L3_MODEL_PRECISION`
+choose the FP32 or the offline INT8 graph, `ONNX_INTRA_OP_THREADS` the
+onnxruntime intra-op threads per session and `ONNX_BATCH_SIZE` the windows per
+session call. Startup refuses resolved `LAYER_POOL_WORKERS` times
+`ONNX_INTRA_OP_THREADS` above the physical cores [Project Decision, extends
+IP-7], and `ONNX_BATCH_SIZE` above 1 with either model in INT8 (dynamic INT8
+scales activations per batch, so scores would depend on the batch).
+
+Step 5E.1 (TM-R2 defaults, TM-R3 `P-degrade` kept as the default): L2 and L3
+budgets are per unique window (`L2_BUDGET_PER_WINDOW_MS`,
+`L3_BUDGET_PER_WINDOW_MS`, calibrated on this machine); `layer_budget_ms()`
+and `total_budget_ms()` hold the formulas. The Step 5E names `L2_BUDGET_MS`
+and `L3_BUDGET_MS` are refused when set.
 """
 
 from __future__ import annotations
@@ -67,8 +81,11 @@ ReasoningEffortName = Literal["none", "low", "medium", "high"]
 RateLimitKeyName = Literal["ip", "session"]
 OutputSanitizerModeName = Literal["block", "neutralize"]
 ContextDefenseVariantName = Literal["D0", "D1", "D2", "D3"]
+ModelPrecisionName = Literal["fp32", "int8"]
 # TM-S5 variants with a per-request randomized delimiter (TM-S3); the only ones production and demo accept.
 RANDOMIZED_CONTEXT_VARIANTS: frozenset[str] = frozenset({"D2", "D3"})
+# Step 5E.1: the Step 5E per-call budget names, declared only so a stale environment or `.env` is refused.
+RETIRED_BUDGET_SETTINGS: dict[str, str] = {"L2_BUDGET_MS": "L2_BUDGET_PER_WINDOW_MS", "L3_BUDGET_MS": "L3_BUDGET_PER_WINDOW_MS"}
 
 # Mode defaults for the two v3.3.3 flags when they are left unset (TM-R7, IP-10).
 RATE_LIMIT_DEFAULT_ON: frozenset[str] = frozenset({"production", "demo"})
@@ -79,6 +96,13 @@ PositiveInt = Annotated[int, Field(gt=0)]
 _PLACEHOLDER_KEYS = frozenset({"changeme", "change_me", "placeholder", "todo", "xxx", "none", "null", "your_groq_api_key_here"})
 _PLACEHOLDER_PATTERN = re.compile(r"^(your[_-].*|.*[_-]here|<.*>)$", re.IGNORECASE)
 _UNSET: Any = object()
+
+
+def physical_core_count() -> int:
+    """Physical cores of this machine (IP-7 pool sizing and the Step 5E oversubscription guard)."""
+    from app.executor import physical_cores
+
+    return physical_cores()
 
 
 def is_placeholder_api_key(value: str) -> bool:
@@ -184,7 +208,20 @@ class Settings(BaseSettings):
     L2_THRESHOLD: float = Field(default=0.80, ge=-1.0, le=1.0, allow_inf_nan=False)
     L3_THRESHOLD: float = Field(default=0.50, gt=0.0, le=1.0, allow_inf_nan=False)
 
-    # Bounded layer pool (IP-7): 0 workers means one per physical core
+    # Step 5E CPU inference (TM-R2, IP-7, IP-5): model precision per artifact directory (fp32 is the pinned
+    # model.onnx, int8 the model_int8.onnx built offline by scripts/quantize_models.py and verified against its
+    # sidecar at startup), onnxruntime intra-op threads per session (inter-op stays 1) and windows per session call.
+    # Defaults follow the Step 5E.1 parity run with the near-threshold slice (LM-1): DeBERTa INT8 fails its pre-set
+    # criterion (26 of 47 near-threshold verdict flips, max probability delta 0.748, max log-odds delta 6.63; the
+    # Step 5E 0.0033 held only on saturated texts) and MiniLM INT8 fails the 0.02 L2 score-delta criterion, so both
+    # stay FP32. INT8 stays selectable; before any measured E1 to E6 run it needs McNemar validation (Rule 8).
+    MINILM_MODEL_PRECISION: ModelPrecisionName = "fp32"
+    L3_MODEL_PRECISION: ModelPrecisionName = "fp32"
+    ONNX_INTRA_OP_THREADS: int = Field(default=1, ge=1, le=64)
+    ONNX_BATCH_SIZE: int = Field(default=1, ge=1, le=16)
+
+    # Bounded layer pool (IP-7): 0 workers means one per physical core. LAYER_POOL_WORKERS (resolved) times
+    # ONNX_INTRA_OP_THREADS may not exceed the physical cores [Project Decision, extends IP-7, Step 5E].
     LAYER_POOL_WORKERS: int = Field(default=0, ge=0)
     LAYER_POOL_QUEUE_LIMIT: int = Field(default=32, ge=0)
 
@@ -214,13 +251,23 @@ class Settings(BaseSettings):
     MAX_CONTEXT_DOCS: PositiveInt = 4
     MAX_CONTEXT_DOC_CHARS: PositiveInt = 1500
 
-    # Time budgets (TM-R2) and P-degrade tightening (TM-R3)
+    # Time budgets (TM-R2, defaults) and P-degrade tightening (TM-R3). Step 5E.1 per-window model (Step 5E audit
+    # Open Decisions A and B, findings M-1 and M-2): L1 and L4 are per call; an L2 or L3 call gets
+    # L<n>_BUDGET_PER_WINDOW_MS * max(1, unique windows of its tokenizer plan over both views), see
+    # `layer_budget_ms`. The per-window defaults are the Step 5E.1 five-run concurrency-1 per-window p99 on the
+    # reference CPU (FP32 MiniLM, INT8 DeBERTa, 4 x 1 threads, batch 1) times 1.25 to 1.5, rounded (AGENTS.md
+    # Rule 8; FP32 MiniLM and FP32 DeBERTa since Step 5E.1). TOTAL_BUDGET_MS is the total of a one-window request (L1 + L2 + L3 + L4 per-window sums must fit
+    # it); a request's total grows by each layer's per-window budget per extra unique window (`total_budget_ms`).
     L1_BUDGET_MS: PositiveInt = 5
-    L2_BUDGET_MS: PositiveInt = 50
-    L3_BUDGET_MS: PositiveInt = 150
+    L2_BUDGET_PER_WINDOW_MS: PositiveInt = 120  # token-dense class pooled p99 95.9 ms x 1.25, rounded up to 5 ms
+    L3_BUDGET_PER_WINDOW_MS: PositiveInt = 3210  # token-dense class pooled p99 2,567.4 ms x 1.25, rounded up to 5 ms
     L4_BUDGET_MS: PositiveInt = 150
-    TOTAL_BUDGET_MS: PositiveInt = 400
+    TOTAL_BUDGET_MS: PositiveInt = 3530  # 5 + 120 + 3,210 + 150 = 3,485, plus the 45 ms overhead slack of Step 5E
     P_DEGRADE_THRESHOLD_DELTA: float = Field(default=0.05, ge=0.0, allow_inf_nan=False)
+    # The Step 5E per-call names. Refused when set (Step 5E.1), so a stale `.env` can never run with a budget
+    # that is silently ignored or read with the old per-call meaning.
+    L2_BUDGET_MS: int | None = Field(default=None, exclude=True)
+    L3_BUDGET_MS: int | None = Field(default=None, exclude=True)
 
     @classmethod
     def settings_customise_sources(
@@ -391,12 +438,74 @@ class Settings(BaseSettings):
                 "shadow_full_e2e writes X0 to X3 to the IP-5 egress cache for the harness oracle join (IP-4, IP-5); "
                 "set CACHE_ENABLED=true and CACHE_WRITES_ENABLED=true"
             )
-        layer_sum = self.L1_BUDGET_MS + self.L2_BUDGET_MS + self.L3_BUDGET_MS + self.L4_BUDGET_MS
+        # [Project Decision, extends IP-5, IP-1, Step 5E] Dynamic INT8 quantizes activations with one scale per batch
+        # tensor, so a batched window's score would depend on the other windows in its batch (text an attacker
+        # controls). INT8 therefore scores one window per call, which keeps every window score batch-independent.
+        if self.ONNX_BATCH_SIZE > 1 and "int8" in (self.MINILM_MODEL_PRECISION, self.L3_MODEL_PRECISION):
+            raise ValueError(
+                "ONNX_BATCH_SIZE above 1 is refused with an INT8 model: dynamic INT8 shares one activation scale "
+                "across the batch, so a window's score would depend on the other windows (Step 5E); use "
+                "ONNX_BATCH_SIZE=1 or FP32 for both models"
+            )
+        cores = physical_core_count()
+        workers = self.LAYER_POOL_WORKERS or cores
+        if workers * self.ONNX_INTRA_OP_THREADS > cores:
+            raise ValueError(
+                f"LAYER_POOL_WORKERS ({workers}) x ONNX_INTRA_OP_THREADS ({self.ONNX_INTRA_OP_THREADS}) exceeds the "
+                f"{cores} physical cores: concurrent layer calls would oversubscribe the CPU and distort every TM-R2 "
+                "timing (IP-7, Step 5E); lower one of them"
+            )
+        for legacy, replacement in RETIRED_BUDGET_SETTINGS.items():
+            if getattr(self, legacy) is not None:
+                raise ValueError(
+                    f"{legacy} was replaced at Step 5E.1 by {replacement}: L2 and L3 budgets are per unique window "
+                    f"(TM-R2); remove {legacy} from the environment and .env and set {replacement} if needed"
+                )
+        layer_sum = self.L1_BUDGET_MS + self.L2_BUDGET_PER_WINDOW_MS + self.L3_BUDGET_PER_WINDOW_MS + self.L4_BUDGET_MS
         if layer_sum > self.TOTAL_BUDGET_MS:
             raise ValueError(
-                f"L1 to L4 budgets sum to {layer_sum} ms, above TOTAL_BUDGET_MS={self.TOTAL_BUDGET_MS} (TM-R2)"
+                f"L1 + one L2 window + one L3 window + L4 budgets sum to {layer_sum} ms, above "
+                f"TOTAL_BUDGET_MS={self.TOTAL_BUDGET_MS} (TM-R2, the one-window request total)"
             )
         return self
+
+    def layer_budget_ms(self, layer: str, windows: int = 1) -> float:
+        """The TM-R2 budget of one call of `layer` (Step 5E.1).
+
+        L1 and L4 are per call. L2 and L3 are `per-window budget * max(1,
+        windows)`, where `windows` is the number of unique window texts of the
+        layer's tokenizer plan over both views (`app.layers.base.
+        unique_window_count`), known before inference starts.
+        """
+        from app.layers.base import windowed_budget_ms
+
+        if layer == "L1":
+            return float(self.L1_BUDGET_MS)
+        if layer == "L4":
+            return float(self.L4_BUDGET_MS)
+        if layer == "L2":
+            return windowed_budget_ms(self.L2_BUDGET_PER_WINDOW_MS, windows)
+        if layer == "L3":
+            return windowed_budget_ms(self.L3_BUDGET_PER_WINDOW_MS, windows)
+        raise ValueError(f"no TM-R2 budget for layer {layer!r}")
+
+    def total_budget_ms(self, *, l2_windows: int = 1, l3_windows: int = 1) -> float:
+        """The effective TM-R2 total of one request (Step 5E.1), excluding target LLM time and the bundle build.
+
+        `TOTAL_BUDGET_MS + L2_BUDGET_PER_WINDOW_MS * (max(1, l2_windows) - 1)
+        + L3_BUDGET_PER_WINDOW_MS * (max(1, l3_windows) - 1)`: a one-window
+        request keeps exactly `TOTAL_BUDGET_MS`, and each extra unique window
+        adds its layer's per-window budget, so a multi-window request is never
+        cut by the one-window total while L2 and L3 are inside their own
+        deadlines. Pass 0 for a disabled layer.
+        """
+        if l2_windows < 0 or l3_windows < 0:
+            raise ValueError("window counts must be >= 0")
+        return float(
+            self.TOTAL_BUDGET_MS
+            + self.L2_BUDGET_PER_WINDOW_MS * (max(1, l2_windows) - 1)
+            + self.L3_BUDGET_PER_WINDOW_MS * (max(1, l3_windows) - 1)
+        )
 
 
 def load_settings(*, env_file: str | Path | None = _UNSET) -> Settings:

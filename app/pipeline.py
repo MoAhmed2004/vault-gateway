@@ -106,12 +106,20 @@ Shadow modes (IP-4), deterministic like `eval`:
 Budgets (TM-R2): a layer call is timed inside its pool thread and a result
 measured above the budget is a timeout (a `block` excepted, see step 3);
 windowed layers also stop between windows once their budget is spent
-(`LayerBudgetExceeded`). The event loop stops waiting after budget plus
-`HANG_GRACE_MS` for a hung call, because asyncio timers on Windows have about
-15.6 ms resolution. A timed-out call keeps its pool slot until it returns
-(IP-7). `TOTAL_BUDGET_MS` is checked at startup against the sum of the L1 to
-L4 budgets; it is not a runtime deadline, and the bundle build is outside it.
-The whole gateway time (bundle build included) is `total_latency_ms`.
+(`LayerBudgetExceeded`). Since Step 5E.1 (closes the Step 5E audit M-1 and
+M-2) L1 and L4 are per call and an L2 or L3 call gets
+`L<n>_BUDGET_PER_WINDOW_MS * max(1, unique windows)` of its tokenizer plan in
+the bundle it scores (`GatewayRuntime.budget_for`), for the prompt and for
+every `aegis_context` document bundle, normalized and neutralized alike; the
+layer computes the same deadline itself. The event loop stops waiting after
+budget plus `HANG_GRACE_MS` for a hung call, because asyncio timers on
+Windows have about 15.6 ms resolution. A timed-out call keeps its pool slot
+until it returns (IP-7). `TOTAL_BUDGET_MS` is the one-window request total,
+checked at startup against L1 + one L2 window + one L3 window + L4; a
+request's effective total is `Settings.total_budget_ms` over its window
+counts (`GatewayRuntime.total_budget_for`). It is not a runtime deadline (the
+per-layer deadlines already bound each call), and the bundle build is outside
+it. The whole gateway time (bundle build included) is `total_latency_ms`.
 
 Cache hits (IP-5, RT-V6; Step 5B.1 LM-2): a replayed `LayerResult` or
 `EgressDecision` carries the measured cache lookup time as `latency_ms`, not
@@ -135,8 +143,16 @@ from app.config import SHADOW_MODES, Settings
 from app.executor import BoundedLayerPool, LoadShed
 from app.groq_client import GroqClient, UpstreamError
 from app.inspection import InspectionConfig, build_inspection_bundle, prompt_hash
-from app.layers.base import DisabledLayer, IngressLayer, LayerBudgetExceeded, TightenableLayer, pin_layer
+from app.layers.base import (
+    DisabledLayer,
+    IngressLayer,
+    LayerBudgetExceeded,
+    TightenableLayer,
+    pin_layer,
+    unique_window_count,
+)
 from app.layers.l4_egress import EgressDecision, L4EgressScanner
+from app.onnx_models import DEBERTA_TOKENIZER_NAME, MINILM_TOKENIZER_NAME
 from app.layers.output_sanitizer import OutputSanitizer, SanitizerResult
 from app.prompting import BuiltPrompt, build_messages, build_user_content
 from app.sanitizer import (
@@ -163,7 +179,18 @@ logger = logging.getLogger("vault.pipeline")
 HANG_GRACE_MS = 50.0
 SHADOW_SAFETY_CEILING_MS = 30_000.0
 EGRESS_VARIANTS = ("X0", "X1", "X2", "X3")
+# Step 5E.1: the windowed layers and the tokenizer plan whose unique windows set their per-call budget.
+WINDOWED_LAYER_TOKENIZERS: dict[str, str] = {"L2": MINILM_TOKENIZER_NAME, "L3": DEBERTA_TOKENIZER_NAME}
 T = TypeVar("T")
+
+
+def layer_tokenizer(layer: IngressLayer | str) -> str:
+    """The tokenizer plan a windowed layer scans: its registered IP-2 limit, else the L2 or L3 default."""
+    limit = getattr(layer, "tokenizer_limit", None)
+    name = getattr(limit, "name", None)
+    if isinstance(name, str):
+        return name
+    return WINDOWED_LAYER_TOKENIZERS[layer if isinstance(layer, str) else layer.name]
 
 
 @dataclass
@@ -186,17 +213,32 @@ class GatewayRuntime:
             self.context_sanitizer = ContextSanitizer.from_settings(self.settings)
 
     @property
-    def budgets_ms(self) -> dict[str, float]:
-        s = self.settings
-        return {"L1": s.L1_BUDGET_MS, "L2": s.L2_BUDGET_MS, "L3": s.L3_BUDGET_MS, "L4": s.L4_BUDGET_MS}
-
-    @property
     def shadow(self) -> bool:
         return self.settings.GATEWAY_MODE in SHADOW_MODES
 
-    def budget_for(self, layer: str) -> float:
-        """The TM-R2 budget of `layer`, or the shadow safety ceiling in a shadow tier (H2)."""
-        return SHADOW_SAFETY_CEILING_MS if self.shadow else self.budgets_ms[layer]
+    def budget_for(self, layer: IngressLayer | str, bundle: InspectionBundle | None = None) -> float:
+        """The TM-R2 budget of one call of `layer` on `bundle`, or the shadow safety ceiling in a shadow tier (H2).
+
+        Step 5E.1: L1 and L4 are per call; L2 and L3 get their per-window
+        budget times the unique windows of their tokenizer plan in `bundle`
+        (one window when no bundle is given), the same deadline the layer
+        computes for itself, so the pipeline timer and the layer agree.
+        """
+        if self.shadow:
+            return SHADOW_SAFETY_CEILING_MS
+        name = layer if isinstance(layer, str) else layer.name
+        windows = 1
+        if bundle is not None and name in WINDOWED_LAYER_TOKENIZERS:
+            windows = unique_window_count(bundle, layer_tokenizer(layer))
+        return self.settings.layer_budget_ms(name, windows)
+
+    def total_budget_for(self, bundle: InspectionBundle, layers: Sequence[IngressLayer]) -> float:
+        """The effective TM-R2 total of one request on `bundle` (`Settings.total_budget_ms`), disabled layers at 0."""
+        counts = {
+            layer.name: unique_window_count(bundle, layer_tokenizer(layer))
+            for layer in layers if layer.enabled and layer.name in WINDOWED_LAYER_TOKENIZERS
+        }
+        return self.settings.total_budget_ms(l2_windows=counts.get("L2", 0), l3_windows=counts.get("L3", 0))
 
 
 @dataclass(frozen=True)
@@ -404,7 +446,7 @@ async def _run_ingress_layer(
         cached = await cache.get_layer(key)
         if cached is not None:
             return _with_latency(cached, (time.perf_counter() - started) * 1000.0)  # LM-2
-    budget = runtime.budget_for(layer.name)
+    budget = runtime.budget_for(layer, bundle)  # Step 5E.1: per unique window for L2 and L3
     outcome = await run_budgeted(lambda: layer.inspect(bundle, degraded=degraded), budget, runtime.pool)
     if outcome.status == "shed":
         raise LoadShed(f"{layer.name} could not be queued")
@@ -581,7 +623,10 @@ async def _run_context(
     delimiter glued to a word restores the word boundary the rules need
     (Step 5D.2 H-2); the document is dropped when either screening flags it.
     The normalized text goes to `prepare()`, which only neutralizes the
-    delimiter family (the same text screened), wraps and datamarks it. Every
+    delimiter family (the same text screened), wraps and datamarks it; the
+    screened neutralized text goes with it, and `prepare()` fails closed when
+    its own neutralization does not reproduce it exactly (Step 5D.2 nit 5,
+    closed at Step 5E). Every
     load shed and fault on this path returns the `context_sanitizer` summary
     row (Step 5D.1 nit 2).
     """
@@ -599,6 +644,7 @@ async def _run_context(
     if not any(layer.name == "L1" for layer in screening):
         return _context_failure(flags, results, "internal_error", started, variant, "L1 is required for TM-S1")
     normalized_texts: list[str] = []
+    neutralized_texts: list[str] = []
     for index, document in enumerate(documents):
         try:
             inputs = await _in_pool(
@@ -615,6 +661,7 @@ async def _run_context(
                 flags, results, "internal_error", started, variant, f"document task {type(exc).__name__} on document {index}"
             )
         normalized_texts.append(inputs.normalized)
+        neutralized_texts.append(inputs.neutralized)
         if isinstance(inputs.bundle, CapExceeded):  # cannot be scanned in full, so it is never forwarded
             logger.warning("TM-S1: aegis_context document %d dropped (%s)", index, inputs.bundle.blocked_by)
             flags.append(inputs.bundle.blocked_by)
@@ -663,7 +710,13 @@ async def _run_context(
     kept_positions = [i for i, flag in enumerate(flags) if flag is None]
     kept = tuple((i, documents[i]) for i in kept_positions)
     kept_texts = tuple(normalized_texts[i] for i in kept_positions)  # the text L1 and L3 screened, before neutralization
-    outcome = await run_budgeted(lambda: sanitizer.prepare(kept, normalized=kept_texts), CONTEXT_PREPARE_GUARD_MS, runtime.pool)
+    # Nit 5: the neutralized text that was screened (H-2) or equals the screened normalized text (nothing removed);
+    # prepare() fails closed if its own neutralization does not reproduce it exactly.
+    kept_neutralized = tuple(neutralized_texts[i] for i in kept_positions)
+    outcome = await run_budgeted(
+        lambda: sanitizer.prepare(kept, normalized=kept_texts, neutralized=kept_neutralized),
+        CONTEXT_PREPARE_GUARD_MS, runtime.pool,
+    )
     if outcome.status == "shed":
         return _context_failure(flags, results, "load_shed", started, variant, "load_shed before prepare")
     if outcome.status != "ok" or not isinstance(outcome.value, PreparedContext):

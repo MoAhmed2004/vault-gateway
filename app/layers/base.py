@@ -38,12 +38,31 @@ unchanged):
   before the deadline, so a block found in time is never lost (Step 5B.1 M-2).
 - `view_results` turns window scores into per-view results for the windowed
   layers (L2, L3), including the production early-stop case.
+- `scan_windows` (Step 5E) is the one window scan of L2 and L3: identical
+  window texts in either view (the decoded view equal to the raw view, or a
+  repeated window) are inferred once, unique texts are scored in batches of
+  `batch_size` in view order (raw, then decoded), and after each batch the
+  scores are taken in order: with `early_stop` the scan ends at the first
+  window that reaches the threshold and the windows after it in that batch
+  are discarded, so the reported scores equal a one-by-one scan; otherwise
+  the deadline is checked after the batch. Batch size 1 is the Step 5B.1
+  scan exactly (block check, then deadline, after every window).
+- Per-window budgets (Step 5E.1, TM-R2 default calibrated, closes the Step
+  5E audit M-1 and M-2): an L2 or L3 call on a bundle gets
+  `per_window_budget_ms * max(1, unique_window_count)`, where
+  `unique_window_count` is the number of distinct window texts of that
+  layer's tokenizer plan over both views (`unique_window_count`), computed
+  from the bundle before any inference. The layer's own `Deadline` and the
+  pipeline's timer (`app.pipeline.GatewayRuntime.layer_budget_ms`) both use
+  `windowed_budget_ms`, so they always agree. Padding a prompt or a document
+  adds windows and therefore budget, so a long benign or padded input is no
+  longer timed out after its first window (the `P-degrade` padding bypass).
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -101,6 +120,66 @@ class TightenableLayer(Protocol):
 def pin_layer(layer: IngressLayer) -> IngressLayer:
     """The request-scoped view of `layer` (IP-7): pinned when it supports pinning, else the layer itself."""
     return layer.pin() if isinstance(layer, PinnableLayer) and layer.enabled else layer
+
+
+def unique_window_texts(views: tuple[tuple[str, tuple[TextWindow, ...]], ...]) -> list[str]:
+    """Distinct window texts in scan order (raw view first); each is inferred at most once per call."""
+    return list(dict.fromkeys(window.text for _, windows in views for window in windows))
+
+
+def plan_views(bundle: InspectionBundle, tokenizer: str) -> tuple[tuple[str, tuple[TextWindow, ...]], ...]:
+    """The (view, windows) pairs a windowed layer scans: raw view first, then the decoded view."""
+    plan = bundle.plan_for(tokenizer)
+    return (("raw_view", plan.raw_windows), ("decoded_view", plan.decoded_windows))
+
+
+def unique_window_count(bundle: InspectionBundle, tokenizer: str) -> int:
+    """Distinct window texts of `tokenizer`'s plan over both views: the inferences a full scan runs (Step 5E.1).
+
+    Deterministic and known before any inference, so the per-window budget of
+    a call is fixed when the call starts. A bundle with no plan for
+    `tokenizer` counts 0 (the layer itself then fails on the missing plan).
+    """
+    try:
+        return len(unique_window_texts(plan_views(bundle, tokenizer)))
+    except KeyError:
+        return 0
+
+
+def windowed_budget_ms(per_window_ms: float, windows: int) -> float:
+    """The TM-R2 budget of one windowed layer call: `per_window_ms * max(1, windows)` (Step 5E.1)."""
+    if per_window_ms <= 0:
+        raise ValueError("per_window_ms must be > 0")
+    if windows < 0:
+        raise ValueError("windows must be >= 0")
+    return float(per_window_ms) * max(1, windows)
+
+
+def scan_windows(
+    views: tuple[tuple[str, tuple[TextWindow, ...]], ...],
+    score_batch: Callable[[Sequence[str]], Sequence[float]],
+    *,
+    threshold: float,
+    early_stop: bool,
+    batch_size: int,
+    deadline: Deadline,
+) -> dict[str, float]:
+    """Scores keyed by window text, scored in batches with the IP-3 early stop and the TM-R2 deadline."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    pending = unique_window_texts(views)
+    scores: dict[str, float] = {}
+    for start in range(0, len(pending), batch_size):
+        chunk = pending[start:start + batch_size]
+        values = list(score_batch(chunk))
+        if len(values) != len(chunk):
+            raise ValueError(f"the model returned {len(values)} scores for {len(chunk)} windows")
+        for text, value in zip(chunk, values, strict=True):
+            scores[text] = float(value)
+            if early_stop and scores[text] >= threshold:
+                return scores  # IP-3: the block is decided; later windows (also later in this batch) are not reported
+        deadline.check()
+    return scores
 
 
 def view_results(

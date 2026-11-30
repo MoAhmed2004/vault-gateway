@@ -37,6 +37,12 @@ failure aborts startup, fail fast):
    shadow tiers), an active L2 version labelled `bootstrap`, or descending
    from one, stops startup: that seed is development and demo data only
    (§2.4).
+   Step 5E: each model loads the precision named by `MINILM_MODEL_PRECISION`
+   or `L3_MODEL_PRECISION` (an INT8 graph must match its sidecar and its
+   pinned FP32 source, or startup stops) with `ONNX_INTRA_OP_THREADS`, and is
+   warmed up on a short input, one full window and one batch of
+   `ONNX_BATCH_SIZE` windows; L2 and L3 score windows in batches of
+   `ONNX_BATCH_SIZE`.
 5. L4 (`L4EgressScanner`, pattern-only Presidio, warmed up, with the embedder
    for X3), and every enabled ingress layer warmed up once.
 6. The upstream: with `UPSTREAM_MODE=groq` the single Groq client module,
@@ -54,7 +60,14 @@ failure aborts startup, fail fast):
 
 `upstream`, `l4`, `extra_layers`, `embedder`, `classifier`, `store` and
 `pool` are injection points for tests. The app owns and closes whatever
-upstream client, store and pool it uses.
+upstream client, store and pool it uses. An injected `embedder` or
+`classifier` whose `runtime` record names a `precision`, `batch_size` or
+`intra_op_threads` other than the resolved settings is refused when the
+factory runs (Step 5E.1 N-5, `check_injected_runtime`).
+
+Budgets (Step 5E.1, TM-R2): L2 and L3 are built with their per-window budget
+(`L2_BUDGET_PER_WINDOW_MS`, `L3_BUDGET_PER_WINDOW_MS`); each call's deadline
+is that budget times the unique windows of the bundle it scores.
 
 Middleware order, outermost first: Starlette's own `ServerErrorMiddleware`
 (always added by Starlette, outside every user middleware; its handler is the
@@ -84,6 +97,7 @@ import hmac
 import inspect
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -277,7 +291,11 @@ def _build_models(
     if not (want_l2 or needs_x3):
         built.embedder = None
     else:
-        minilm = embedder if embedder is not None else MiniLMEmbedder(settings.MINILM_MODEL_DIR)
+        minilm = embedder if embedder is not None else MiniLMEmbedder(
+            settings.MINILM_MODEL_DIR, precision=settings.MINILM_MODEL_PRECISION,
+            intra_op_threads=settings.ONNX_INTRA_OP_THREADS,
+        )
+        _warm_up_model("MiniLM", minilm, settings.ONNX_BATCH_SIZE)
         built.embedder = minilm
         if want_l2:
             if store is None:
@@ -295,22 +313,70 @@ def _build_models(
                 L2ThreatMemoryLayer(
                     minilm, store, threshold=settings.L2_THRESHOLD,
                     degrade_delta=settings.P_DEGRADE_THRESHOLD_DELTA,
-                    budget_ms=None if shadow else settings.L2_BUDGET_MS,
+                    window_budget_ms=None if shadow else settings.L2_BUDGET_PER_WINDOW_MS,
                     early_stop=not shadow,
+                    batch_size=settings.ONNX_BATCH_SIZE,
                 )
             )
     if settings.L3_ENABLED and "L3" not in extra_names:
         model = classifier if classifier is not None else DebertaClassifier(
-            settings.L3_MODEL_DIR, malicious_label=settings.L3_MALICIOUS_LABEL
+            settings.L3_MODEL_DIR, malicious_label=settings.L3_MALICIOUS_LABEL,
+            precision=settings.L3_MODEL_PRECISION, intra_op_threads=settings.ONNX_INTRA_OP_THREADS,
         )
+        _warm_up_model("DeBERTa", model, settings.ONNX_BATCH_SIZE)
         built.layers.append(
             L3ClassifierLayer(
                 model, threshold=settings.L3_THRESHOLD,
-                budget_ms=None if shadow else settings.L3_BUDGET_MS,
+                window_budget_ms=None if shadow else settings.L3_BUDGET_PER_WINDOW_MS,
                 early_stop=not shadow,
+                batch_size=settings.ONNX_BATCH_SIZE,
             )
         )
     return built
+
+
+def check_injected_runtime(settings: Settings, model: object, *, role: str) -> None:
+    """Step 5E.1 N-5: an injected embedder or classifier must declare the runtime the settings resolve to.
+
+    A model passed to `create_app` skips the constructor that applies
+    `MINILM_MODEL_PRECISION` or `L3_MODEL_PRECISION` and `ONNX_INTRA_OP_THREADS`,
+    so its `runtime` record (when it has one; test doubles without it are
+    exempt) is compared with the settings: `precision`, `batch_size` (against
+    `ONNX_BATCH_SIZE`) and `intra_op_threads`, each when present. A mismatch
+    raises `ValueError` before the app is built, so an injected model can
+    never bypass the INT8 batch guard, the precision choice or the IP-7
+    oversubscription guard.
+    """
+    runtime = getattr(model, "runtime", None)
+    if runtime is None:
+        return
+    if not isinstance(runtime, dict):
+        raise ValueError(f"injected {role} runtime must be a dict")
+    setting = "MINILM_MODEL_PRECISION" if role == "embedder" else "L3_MODEL_PRECISION"
+    expected = {
+        "precision": (setting, getattr(settings, setting)),
+        "batch_size": ("ONNX_BATCH_SIZE", settings.ONNX_BATCH_SIZE),
+        "intra_op_threads": ("ONNX_INTRA_OP_THREADS", settings.ONNX_INTRA_OP_THREADS),
+    }
+    for key, (name, value) in expected.items():
+        if key in runtime and runtime[key] != value:
+            raise ValueError(
+                f"injected {role} runtime {key}={runtime[key]!r} differs from {name}={value!r} (Step 5E.1 N-5): an "
+                "injected model must match the resolved settings"
+            )
+
+
+def _warm_up_model(label: str, model: Any, batch_size: int) -> None:
+    """Step 5E warm-up: run the window and batch shapes once before traffic (TM-R2). A fault stops startup."""
+    warm_up = getattr(model, "warm_up", None)
+    if not callable(warm_up):
+        return  # a test double without onnxruntime state
+    started = time.perf_counter()
+    warm_up(batch_size)
+    logger.info(
+        "%s warmed up in %.0f ms (%s, batch %d)", label, (time.perf_counter() - started) * 1000.0,
+        getattr(model, "runtime", {}), batch_size,
+    )
 
 
 async def _shutdown_step(label: str, step: Callable[[], Any]) -> None:
@@ -366,6 +432,10 @@ def create_app(
         raise TypeError("settings must be an app.config.Settings instance")
     if telemetry_sink is not None and not isinstance(telemetry_sink, TelemetrySink):
         raise TypeError("telemetry_sink must implement contracts.TelemetrySink")
+    if embedder is not None:  # Step 5E.1 N-5: injected models cannot bypass the precision and batch-size guards
+        check_injected_runtime(resolved, embedder, role="embedder")
+    if classifier is not None:
+        check_injected_runtime(resolved, classifier, role="classifier")
     calls_target = resolved.GATEWAY_MODE != "shadow_ingress_only"  # IP-4: zero Groq calls in that tier
     if calls_target and upstream is None and resolved.UPSTREAM_MODE == "groq" and not resolved.GROQ_API_KEY.strip():
         raise ValueError("UPSTREAM_MODE=groq requires GROQ_API_KEY (§2.7 startup model check)")

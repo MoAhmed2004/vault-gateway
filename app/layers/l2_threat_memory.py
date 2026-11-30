@@ -29,14 +29,28 @@ score, so a concurrent hardening swap never mixes versions inside a request.
 mode, revision); the collection version is keyed separately as
 `chroma_version`.
 
-Budget (TM-R2): with a `budget_ms` the layer checks its deadline after every
-window (after the block check) and stops with `LayerBudgetExceeded` (a
-`timeout`) once its budget is spent. The shadow tiers build L2 with
-`budget_ms=None` (IP-4, Step 5B.1 H2).
+Budget (TM-R2; per window since Step 5E.1): with a `window_budget_ms` the
+call's deadline is `window_budget_ms * max(1, unique windows)` of the bundle's
+`minilm` plan over both views (`app.layers.base.windowed_budget_ms`), fixed
+before the first inference; the layer checks it after every window (after
+the block check) and stops with `LayerBudgetExceeded` (a `timeout`) once it
+is spent. The shadow tiers build L2 with `window_budget_ms=None` (IP-4, Step
+5B.1 H2).
 
 P-degrade (TM-R3): `degraded=True` lowers the threshold by `degrade_delta`
 (default 0.05); `tighten()` applies the same lowered threshold to completed
 results from their scores, without re-running the model.
+
+Batching (Step 5E): `batch_size` windows are embedded in one padded session
+call and scored together against the pinned matrix through
+`app.layers.base.scan_windows` (each identical window text once, early stop
+and deadline after each batch, reported scores equal to a one-by-one scan).
+`batch_size` and the embedder's runtime (precision, threads) are part of the
+layer version (`L2_REVISION` 3). An INT8 embedder has its own embedder
+version, so it needs an L2 collection built with it (`scripts/
+build_l2_collection.py --precision int8 --chroma data/int8/chroma_db`, then
+that `CHROMA_DB_PATH`); a collection built with the FP32 embedder is refused
+at startup.
 
 Hardening (§3.6 step 2): `harden_threat_memory()` embeds every window of both
 views of each text and inserts them as a new collection version through
@@ -59,14 +73,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 from app.inspection import InspectionConfig, build_inspection_bundle
-from app.layers.base import Deadline, view_results
-from app.onnx_models import Embedder, tokenizer_limit_for
+from app.layers.base import Deadline, plan_views, scan_windows, unique_window_texts, view_results, windowed_budget_ms
+from app.onnx_models import Embedder, embed_texts, model_runtime, tokenizer_limit_for
 from app.vector_store import CollectionVersion, ThreatMemoryStore, ThreatRecord, normalize_rows
 from contracts.hashing import canonical_hash
 from contracts.inspection import CapExceeded, InspectionBundle, TextWindow
@@ -74,7 +88,8 @@ from contracts.layer_result import LayerResult
 
 logger = logging.getLogger("vault.layers.l2")
 
-L2_REVISION = 2
+L2_REVISION = 3
+DEFAULT_BATCH_SIZE = 1
 DEFAULT_L2_THRESHOLD = 0.80
 DEFAULT_DEGRADE_DELTA = 0.05
 DEFAULT_MAX_UNK_RATIO = 0.50
@@ -98,21 +113,27 @@ class L2ThreatMemoryLayer:
         *,
         threshold: float = DEFAULT_L2_THRESHOLD,
         degrade_delta: float = DEFAULT_DEGRADE_DELTA,
-        budget_ms: float | None = None,
+        window_budget_ms: float | None = None,
         early_stop: bool = True,
+        batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> None:
         if not -1.0 <= threshold <= 1.0:
             raise ValueError("L2 threshold must be a cosine similarity in [-1, 1]")
         if degrade_delta < 0:
             raise ValueError("degrade_delta must be >= 0")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("L2 batch_size must be an integer >= 1")
+        if window_budget_ms is not None and not window_budget_ms > 0:
+            raise ValueError("L2 window_budget_ms must be > 0 or None")
         if store.embedder_version != embedder.version:
             raise ValueError("the threat memory store was opened for a different embedder version")
         self.embedder = embedder
         self.store = store
         self.threshold = threshold
         self.degrade_delta = degrade_delta
-        self.budget_ms = budget_ms
+        self.window_budget_ms = window_budget_ms
         self.early_stop = early_stop
+        self.batch_size = batch_size
         self.tokenizer_limit = tokenizer_limit_for(embedder)
         self.version = canonical_hash(
             {
@@ -124,6 +145,8 @@ class L2ThreatMemoryLayer:
                 "threshold": threshold,
                 "score": "max-exact-cosine",
                 "scan": "early-stop" if early_stop else "all-windows",
+                "batch_size": batch_size,
+                "runtime": model_runtime(embedder),
             }
         )
 
@@ -151,28 +174,25 @@ class L2ThreatMemoryLayer:
     def threshold_for(self, degraded: bool) -> float:
         return self.threshold - self.degrade_delta if degraded else self.threshold
 
+    def call_budget_ms(self, views: tuple[tuple[str, tuple[TextWindow, ...]], ...]) -> float | None:
+        """This call's TM-R2 deadline: the per-window budget times the unique windows (Step 5E.1), or None."""
+        if self.window_budget_ms is None:
+            return None
+        return windowed_budget_ms(self.window_budget_ms, len(unique_window_texts(views)))
+
     def score(self, bundle: InspectionBundle, collection: CollectionVersion, *, degraded: bool) -> tuple[LayerResult, ...]:
-        deadline = Deadline(self.budget_ms)
-        plan = bundle.plan_for(self.embedder.name)
-        views: tuple[tuple[str, tuple[TextWindow, ...]], ...] = (
-            ("raw_view", plan.raw_windows),
-            ("decoded_view", plan.decoded_windows),
-        )
+        views: tuple[tuple[str, tuple[TextWindow, ...]], ...] = plan_views(bundle, self.embedder.name)
+        deadline = Deadline(self.call_budget_ms(views))
         threshold = self.threshold_for(degraded)
-        scores: dict[str, float] = {}
-        stopped = False
-        for _, windows in views:
-            for window in windows:
-                if window.text in scores:
-                    continue
-                vector = self.embedder.embed(window.text)
-                scores[window.text] = _clamp(collection.max_similarity(vector[None, :])[0])
-                if self.early_stop and scores[window.text] >= threshold:
-                    stopped = True  # IP-3: the block is decided; later windows are not needed
-                    break
-                deadline.check()
-            if stopped:
-                break
+
+        def score_batch(texts: Sequence[str]) -> list[float]:
+            vectors = embed_texts(self.embedder, texts)
+            return [_clamp(value) for value in collection.max_similarity(vectors)]
+
+        scores = scan_windows(
+            views, score_batch, threshold=threshold, early_stop=self.early_stop,
+            batch_size=self.batch_size, deadline=deadline,
+        )
         return view_results(self.name, views, scores, threshold, deadline.elapsed_ms())
 
     def tighten(self, results: tuple[LayerResult, ...]) -> tuple[LayerResult, ...]:
@@ -202,6 +222,10 @@ class PinnedL2:
     @property
     def chroma_version(self) -> str | None:
         return self.collection.version
+
+    @property
+    def tokenizer_limit(self):  # noqa: ANN201  the IP-2 limit of the wrapped layer (Step 5E.1 window count)
+        return self.layer.tokenizer_limit
 
     def inspect(self, bundle: InspectionBundle, *, degraded: bool = False) -> tuple[LayerResult, ...]:
         return self.layer.score(bundle, self.collection, degraded=degraded)

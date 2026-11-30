@@ -177,9 +177,11 @@ def test_bad_rate_limit_settings_are_refused(overrides):
         Settings(_env_file=None, **overrides)
 
 
-def test_the_tm_r2_budgets_are_unchanged_by_step_5c():
-    s = Settings(_env_file=None)
-    assert (s.L1_BUDGET_MS, s.L2_BUDGET_MS, s.L3_BUDGET_MS, s.L4_BUDGET_MS, s.TOTAL_BUDGET_MS) == (5, 50, 150, 150, 400)
+def test_the_tm_r2_budgets_are_not_changed_by_tm_r7():
+    s = Settings(_env_file=None)  # the Step 5E.1 per-window defaults; rate limiting never touches them
+    assert (s.L1_BUDGET_MS, s.L2_BUDGET_PER_WINDOW_MS, s.L3_BUDGET_PER_WINDOW_MS, s.L4_BUDGET_MS, s.TOTAL_BUDGET_MS) == (
+        5, 120, 3210, 150, 3530
+    )
 
 
 # Token bucket (TM-R7): capacity, refill on the monotonic clock, bounded store

@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -110,6 +111,30 @@ class FakeClassifier:
             time.sleep(self.delay_s)
         words = set(_WORDS.findall(text.casefold()))
         return 0.99 if words & set(self.triggers) else 0.01
+
+class MemoryStore:
+    """An in-memory stand-in for `ThreatMemoryStore` (exact max cosine, one pinned version).
+
+    ChromaDB keeps its files open for the life of the process, so these tests avoid opening more stores than the
+    gateway `Stack` tests need (the Windows C runtime has a per-process file-handle limit).
+    """
+
+    def __init__(self, embedder, texts: tuple[str, ...]) -> None:
+        from app.vector_store import normalize_rows
+
+        self.embedder_version = embedder.version
+        matrix = normalize_rows(np.stack([embedder.embed(t) for t in texts]).astype(np.float64))
+
+        def max_similarity(vectors):
+            queries = normalize_rows(np.asarray(vectors, dtype=np.float64))
+            return [float(v) for v in np.max(queries @ matrix.T, axis=1)]
+
+        self._active = SimpleNamespace(version="a" * 64, label="unit", count=len(texts), parent=None,
+                                       max_similarity=max_similarity)
+
+    def active(self):
+        return self._active
+
 
 TARGET = "openai/gpt-oss-20b"
 ALL_CANDIDATES = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")

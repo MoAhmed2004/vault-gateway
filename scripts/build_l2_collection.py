@@ -2,7 +2,14 @@
 
 Usage:
     python scripts/build_l2_collection.py --input FILE.jsonl --label LABEL [--fresh]
-                                         [--chroma DIR] [--model-dir DIR]
+                                         [--chroma DIR] [--model-dir DIR] [--precision fp32|int8]
+
+`--precision` (Step 5E) selects the MiniLM graph and must equal the gateway's
+`MINILM_MODEL_PRECISION`: an INT8 embedder has its own embedder version, so
+its collection is built into its own `--chroma` directory (for example
+`data/int8/chroma_db`, a `chroma_db` directory, so it is git-ignored and
+covered by the attacker isolation guard) and an FP32 collection is never
+reused for it.
 
 `FILE.jsonl` holds one JSON object per line with a `text` field (and an
 optional `source`). Every window of both views of each text (the same
@@ -64,10 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fresh", action="store_true", help="start a new root version instead of extending the active one")
     parser.add_argument("--chroma", type=Path, default=DEFAULT_CHROMA_DB_PATH)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MINILM_MODEL_DIR)
+    parser.add_argument("--precision", choices=("fp32", "int8"), default="fp32",
+                        help="MiniLM graph; must equal the gateway's MINILM_MODEL_PRECISION (use its own --chroma for int8)")
     args = parser.parse_args(argv)
 
     texts, source = read_texts(args.input)
-    embedder = MiniLMEmbedder(args.model_dir)
+    embedder = MiniLMEmbedder(args.model_dir, precision=args.precision)
     store = ThreatMemoryStore(args.chroma, embedder_version=embedder.version)
     store.open()
     config = InspectionConfig(tokenizers=(tokenizer_limit_for(embedder),))

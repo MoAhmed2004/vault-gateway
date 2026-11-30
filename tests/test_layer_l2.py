@@ -130,7 +130,7 @@ def test_degraded_inspect_uses_the_lowered_threshold(store, embedder):
 def test_budget_stops_the_layer_between_windows(store):
     slow = FakeEmbedder(delay_s=0.03)
     store_slow = store
-    layer = L2ThreatMemoryLayer(slow, store_slow, budget_ms=10)
+    layer = L2ThreatMemoryLayer(slow, store_slow, window_budget_ms=10)
     with pytest.raises(LayerBudgetExceeded):
         layer.inspect(bundle_of("one two three", slow))
 
@@ -346,10 +346,10 @@ def test_shadow_l2_scans_every_window_of_both_views(store, embedder):
 def test_production_l2_keeps_a_block_found_before_the_deadline(store):
     slow = FakeEmbedder(delay_s=0.03)
     bundle = bundle_of(EARLY, slow)
-    results = L2ThreatMemoryLayer(slow, store, budget_ms=20, early_stop=True).inspect(bundle)  # first embed: 30 ms > 20 ms
+    results = L2ThreatMemoryLayer(slow, store, window_budget_ms=20, early_stop=True).inspect(bundle)  # 30 ms per embed > 20 ms per window
     assert results[0].verdict == "block"
-    with pytest.raises(LayerBudgetExceeded):  # the Step 5B behaviour: the block was lost at the deadline
-        L2ThreatMemoryLayer(slow, store, budget_ms=20, early_stop=False).inspect(bundle)
+    with pytest.raises(LayerBudgetExceeded):  # 30 ms per window overruns 20 ms x windows before the last one
+        L2ThreatMemoryLayer(slow, store, window_budget_ms=20, early_stop=False).inspect(bundle)
 
 
 def test_scan_mode_is_part_of_the_layer_version(store, embedder):

@@ -56,7 +56,10 @@ def test_default_caps_and_budgets():
     s = make()
     assert (s.MAX_REQUEST_BODY_BYTES, s.MAX_PROMPT_CHARS, s.MAX_WINDOWS_PER_VIEW) == (131072, 4000, 16)
     assert (s.MAX_CONTEXT_DOCS, s.MAX_CONTEXT_DOC_CHARS) == (4, 1500)
-    assert (s.L1_BUDGET_MS, s.L2_BUDGET_MS, s.L3_BUDGET_MS, s.TOTAL_BUDGET_MS) == (5, 50, 150, 400)
+    # Step 5E.1: L2 and L3 per unique window (five-run calibration), TOTAL_BUDGET_MS the one-window total
+    assert (s.L1_BUDGET_MS, s.L2_BUDGET_PER_WINDOW_MS, s.L3_BUDGET_PER_WINDOW_MS, s.L4_BUDGET_MS, s.TOTAL_BUDGET_MS) == (
+        5, 120, 3210, 150, 3530
+    )
     assert s.P_DEGRADE_THRESHOLD_DELTA == 0.05
 
 
@@ -66,7 +69,11 @@ def test_every_env_example_key_is_a_setting():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             keys.add(line.split("=", 1)[0])
-    assert keys == set(SETTING_KEYS)
+    from app.config import RETIRED_BUDGET_SETTINGS
+
+    # the Step 5E per-call budget names exist only to be refused (Step 5E.1), so .env.example must not list them
+    assert keys == set(SETTING_KEYS) - set(RETIRED_BUDGET_SETTINGS)
+    assert not keys & set(RETIRED_BUDGET_SETTINGS)
 
 
 def test_env_example_values_equal_defaults_with_blank_groq_key():
@@ -221,8 +228,10 @@ def test_failover_true_from_env_rejected(monkeypatch):
         ("MAX_CONTEXT_DOCS", 0),
         ("MAX_CONTEXT_DOC_CHARS", 0),
         ("L1_BUDGET_MS", 0),
-        ("L2_BUDGET_MS", -1),
-        ("L3_BUDGET_MS", 0),
+        ("L2_BUDGET_PER_WINDOW_MS", -1),
+        ("L3_BUDGET_PER_WINDOW_MS", 0),
+        ("L2_BUDGET_MS", 50),  # the Step 5E per-call names are refused (Step 5E.1)
+        ("L3_BUDGET_MS", 150),
         ("TOTAL_BUDGET_MS", 0),
         ("P_DEGRADE_THRESHOLD_DELTA", float("nan")),
         ("P_DEGRADE_THRESHOLD_DELTA", float("inf")),

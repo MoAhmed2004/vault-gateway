@@ -74,7 +74,7 @@ def test_unknown_policy_and_negative_counts_are_errors():
 
 
 def test_p_degrade_lowers_the_l2_threshold_by_0_05_when_deciding_from_completed_layers(tmp_path):
-    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY="P-degrade", L3_BUDGET_MS=10)
+    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY="P-degrade", L3_BUDGET_PER_WINDOW_MS=10)
     (response,) = stack.chat(IN_BAND)
     assert_uniform(response)
     (record,) = stack.sink.records
@@ -87,7 +87,7 @@ def test_p_degrade_lowers_the_l2_threshold_by_0_05_when_deciding_from_completed_
 
 
 def test_p_degrade_admits_when_the_completed_layers_allow_under_the_tightened_threshold(tmp_path):
-    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY="P-degrade", L3_BUDGET_MS=10)
+    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY="P-degrade", L3_BUDGET_PER_WINDOW_MS=10)
     (response,) = stack.chat(BELOW_BAND)
     assert response.status_code == 200
     (record,) = stack.sink.records
@@ -97,7 +97,7 @@ def test_p_degrade_admits_when_the_completed_layers_allow_under_the_tightened_th
 
 @pytest.mark.parametrize(("policy", "admitted"), [("P-open", True), ("P-closed", False)])
 def test_p_open_and_p_closed_do_not_tighten(tmp_path, policy, admitted):
-    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY=policy, L3_BUDGET_MS=10)
+    stack = Stack(tmp_path, classifier=slow_l3(), TIMEOUT_POLICY=policy, L3_BUDGET_PER_WINDOW_MS=10)
     (response,) = stack.chat(IN_BAND)
     (record,) = stack.sink.records
     assert all(r.verdict == "allow" for r in record.layer_results if r.layer == "L2")  # threshold stays 0.80
@@ -111,7 +111,7 @@ def test_p_open_and_p_closed_do_not_tighten(tmp_path, policy, admitted):
 def test_p_degrade_behaves_as_p_closed_when_no_layer_completed(tmp_path):
     stack = Stack(
         tmp_path, embedder=FakeEmbedder(delay_s=0.08), classifier=slow_l3(), extra_layers=(_SlowL1(),),
-        TIMEOUT_POLICY="P-degrade", L2_BUDGET_MS=10, L3_BUDGET_MS=10,
+        TIMEOUT_POLICY="P-degrade", L2_BUDGET_PER_WINDOW_MS=10, L3_BUDGET_PER_WINDOW_MS=10,
     )
     (response,) = stack.chat("What is the capital of France?")
     assert_uniform(response)

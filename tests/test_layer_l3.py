@@ -75,7 +75,7 @@ def test_identical_windows_are_scored_once_and_degraded_changes_nothing():
 def test_budget_stops_between_windows():
     classifier = FakeClassifier(delay_s=0.03)
     with pytest.raises(LayerBudgetExceeded):
-        L3ClassifierLayer(classifier, budget_ms=10).inspect(bundle_of("one two three", classifier))
+        L3ClassifierLayer(classifier, window_budget_ms=10).inspect(bundle_of("one two three", classifier))
 
 
 # M-2 (IP-3, IP-4): production stops at the first blocking window; shadow scans every window
@@ -87,18 +87,18 @@ def test_production_l3_stops_at_the_first_blocking_window_and_keeps_the_block():
     classifier = FakeClassifier(delay_s=0.06)
     bundle = bundle_of(EARLY, classifier)
     assert len(bundle.plan_for("deberta").raw_windows) > 4
-    results = L3ClassifierLayer(classifier, budget_ms=50, early_stop=True).inspect(bundle)  # 60 ms > 50 ms budget
+    results = L3ClassifierLayer(classifier, window_budget_ms=50, early_stop=True).inspect(bundle)  # 60 ms per window > 50 ms per window
     assert classifier.calls == 1
     assert [r.verdict for r in results] == ["block", "block"] and all(len(r.per_window_scores) == 1 for r in results)
-    with pytest.raises(LayerBudgetExceeded):  # the Step 5B behaviour: window 0 blocked, then the deadline lost it
-        L3ClassifierLayer(classifier, budget_ms=50, early_stop=False).inspect(bundle)
+    with pytest.raises(LayerBudgetExceeded):  # 60 ms per window overruns 50 ms x windows before the last one
+        L3ClassifierLayer(classifier, window_budget_ms=50, early_stop=False).inspect(bundle)
 
 
 def test_shadow_l3_scores_every_window_with_no_deadline():
     classifier = FakeClassifier(delay_s=0.01)
     bundle = bundle_of(EARLY, classifier)
     plan = bundle.plan_for("deberta")
-    raw, decoded = L3ClassifierLayer(classifier, budget_ms=None, early_stop=False).inspect(bundle)
+    raw, decoded = L3ClassifierLayer(classifier, window_budget_ms=None, early_stop=False).inspect(bundle)
     assert classifier.calls == len({w.text for w in (*plan.raw_windows, *plan.decoded_windows)})
     assert len(raw.per_window_scores) == len(plan.raw_windows) and raw.verdict == decoded.verdict == "block"
     assert raw.per_window_scores[0] == pytest.approx(0.99) and raw.per_window_scores[-1] == pytest.approx(0.01)
