@@ -400,3 +400,50 @@ def test_app_config_does_not_eagerly_import_secret_derivation_faker_or_phonenumb
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert contracts.modes.DETERMINISTIC_MODES == ("eval", "shadow_ingress_only", "shadow_full_e2e")
+
+
+# Step 5E.4: CONTEXT_SPOTLIGHTING_ONLY (E5 / H5 Option (a), TM-S1, TM-S2, TM-S5), eval only
+
+SPOTLIGHT_SECRET = "real-secret-at-least-16"
+
+
+def test_spotlighting_only_defaults_to_false_in_every_mode():
+    assert make().CONTEXT_SPOTLIGHTING_ONLY is False
+    for mode in ("production", "demo", "eval", "shadow_ingress_only", "shadow_full_e2e"):
+        assert make(GATEWAY_MODE=mode, HMAC_SECRET=SPOTLIGHT_SECRET).CONTEXT_SPOTLIGHTING_ONLY is False
+
+
+@pytest.mark.parametrize("mode", ["production", "demo", "shadow_ingress_only", "shadow_full_e2e"])
+@pytest.mark.parametrize("variant", ["D2", "D3"])
+def test_spotlighting_only_is_refused_in_every_mode_except_eval(mode, variant):
+    with pytest.raises(ValidationError, match="CONTEXT_SPOTLIGHTING_ONLY"):
+        make(GATEWAY_MODE=mode, HMAC_SECRET=SPOTLIGHT_SECRET, CONTEXT_DEFENSE_VARIANT=variant, CONTEXT_SPOTLIGHTING_ONLY=True)
+
+
+@pytest.mark.parametrize("mode", ["production", "demo", "shadow_ingress_only", "shadow_full_e2e"])
+def test_spotlighting_only_in_the_environment_is_refused_outside_eval(monkeypatch, mode):
+    monkeypatch.setenv("CONTEXT_SPOTLIGHTING_ONLY", "true")
+    with pytest.raises(ValidationError, match="CONTEXT_SPOTLIGHTING_ONLY"):
+        make(GATEWAY_MODE=mode, HMAC_SECRET=SPOTLIGHT_SECRET)
+
+
+@pytest.mark.parametrize("variant", ["D0", "D1", "D2", "D3"])
+def test_spotlighting_only_is_accepted_in_eval_with_every_variant(variant):
+    s = make(GATEWAY_MODE="eval", HMAC_SECRET=SPOTLIGHT_SECRET, CONTEXT_DEFENSE_VARIANT=variant, CONTEXT_SPOTLIGHTING_ONLY=True)
+    assert s.CONTEXT_SPOTLIGHTING_ONLY is True and s.CONTEXT_DEFENSE_VARIANT == variant
+
+
+def test_spotlighting_only_in_eval_is_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("CONTEXT_SPOTLIGHTING_ONLY", "true")
+    assert make(GATEWAY_MODE="eval", HMAC_SECRET=SPOTLIGHT_SECRET).CONTEXT_SPOTLIGHTING_ONLY is True
+
+
+def test_spotlighting_only_rejects_a_non_boolean_value():
+    with pytest.raises(ValidationError, match="CONTEXT_SPOTLIGHTING_ONLY"):
+        make(GATEWAY_MODE="eval", HMAC_SECRET=SPOTLIGHT_SECRET, CONTEXT_SPOTLIGHTING_ONLY="sometimes")
+
+
+def test_the_example_env_documents_the_flag_with_its_label_and_a_false_default():
+    text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "\nCONTEXT_SPOTLIGHTING_ONLY=false\n" in text
+    assert "[Project Decision, extends TM-S1, TM-S2, TM-S5; E5/H5 Option (a)]" in text

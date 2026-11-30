@@ -43,6 +43,10 @@ Step 5E.3 (N-1, TM-S1, LLM10): the same admission runs on every `aegis_context`
 document screening pass (`l3_token_admission` against `MAX_L3_TOTAL_TOKENS`),
 and `MAX_CONTEXT_L3_TOTAL_TOKENS` (default 6144, a positive integer) caps the
 total of one request's admitted document passes; see `app/pipeline._run_context`.
+
+Step 5E.4 (E5 / H5 Option (a), TM-S1, TM-S2, TM-S5): `CONTEXT_SPOTLIGHTING_ONLY`
+(default false) is the eval-only spotlighting-only ablation arm; every mode
+except `eval` refuses true [Project Decision, extends TM-S1, TM-S2, TM-S5].
 """
 
 from __future__ import annotations
@@ -198,6 +202,11 @@ class Settings(BaseSettings):
     # D1 static tags, D2 randomized delimiters (TM-S3, default), D3 D2 plus datamarking. D0 and D1 have no
     # per-request delimiter, so production and demo refuse them (TM-S3: a nonce is never reused there).
     CONTEXT_DEFENSE_VARIANT: ContextDefenseVariantName = "D2"
+    # E5 / H5 Option (a) [Project Decision, extends TM-S1, TM-S2, TM-S5; Step 5E.4]: the spotlighting-only ablation arm.
+    # True turns TM-S1 document screening (L1, L3, token admission, the Step 5D.2 re-screening) and TM-S2 hygiene
+    # (normalization and delimiter neutralization) off, so a delimiter-breakout payload reaches the D0 to D3 wrapping
+    # unmodified. It exists only to measure H5, so every mode except `eval` refuses it; the default arm is unchanged.
+    CONTEXT_SPOTLIGHTING_ONLY: bool = False
 
     # Egress (IP-6, §2.1): X0 none, X1 Presidio, X2 + exact canary and planted PII, X3 + decoded-text and leak check
     EGRESS_VARIANT: EgressVariantName = "X2"
@@ -444,6 +453,14 @@ class Settings(BaseSettings):
                 f"{self.GATEWAY_MODE} refuses CONTEXT_DEFENSE_VARIANT={self.CONTEXT_DEFENSE_VARIANT}: production and "
                 "demo wrap every aegis_context document in a never-reused randomized delimiter (TM-S3); use D2 or D3. "
                 "D0 and D1 are E5 variants for eval and the shadow tiers (TM-S5)"
+            )
+        # [Project Decision, extends TM-S1, TM-S2, TM-S5; E5/H5 Option (a)] the ablation arm removes the screening and
+        # the hygiene that protect a deployed gateway, so only the offline `eval` mode may run it.
+        if self.CONTEXT_SPOTLIGHTING_ONLY and self.GATEWAY_MODE != "eval":
+            raise ValueError(
+                f"{self.GATEWAY_MODE} refuses CONTEXT_SPOTLIGHTING_ONLY=true: the spotlighting-only arm disables TM-S1 "
+                "screening and TM-S2 neutralization and is an eval-only ablation for E5 / H5; production, demo and "
+                "both shadow tiers keep the full pipeline"
             )
         if self.GATEWAY_MODE in DETERMINISTIC_MODES:
             secret = self.HMAC_SECRET.strip()

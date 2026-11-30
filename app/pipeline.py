@@ -56,7 +56,10 @@ Production and `eval` (IP-3):
    and in every gateway mode. The record carries every screening result (layer `L1` or `L3`,
    view `aegis_context[<i>].<view>`, and `aegis_context[<i>].neutralized.<view>`
    for the second screening) and one `context_sanitizer` summary result; a request without documents carries
-   neither, so its record is unchanged.
+   neither, so its record is unchanged. Step 5E.4 (E5 / H5 Option (a)): with
+   `CONTEXT_SPOTLIGHTING_ONLY=true`, `eval` only, none of the above screening
+   or TM-S2 hygiene runs; every document is wrapped as received and the
+   summary result says `spotlighting_only` (`_run_spotlighting_only`).
 5. Target: the gateway-built `[system, user]` message list (PS-4, CA-3), the
    raw view forwarded untouched (IP-1), through the IP-5 target-response cache
    and the single Groq client module. `target_called=True` from here on.
@@ -184,6 +187,7 @@ from app.prompting import BuiltPrompt, build_messages, build_user_content
 from app.sanitizer import (
     NEUTRALIZED_STAGE,
     SCREENING_LAYERS,
+    SPOTLIGHTING_ONLY_MODE,
     ContextSanitizer,
     PreparedContext,
     document_view,
@@ -191,7 +195,7 @@ from app.sanitizer import (
     normalize_document,
     summary_result,
 )
-from app.schemas import GatewayRequest
+from app.schemas import ContextDocument, GatewayRequest
 from app.timeout_policy import admit_after_faults, tighten_after_fault
 from contracts.cache_keys import egress_verdict_key, layer_verdict_key, raw_response_hash, target_response_key
 from contracts.hashing import canonical_hash
@@ -575,12 +579,19 @@ CONTEXT_PREPARE_GUARD_MS = SHADOW_SAFETY_CEILING_MS
 
 
 def _context_failure(
-    flags: Sequence[str | None], results: Sequence[LayerResult], status: str, started: float, variant: str, note: str
+    flags: Sequence[str | None],
+    results: Sequence[LayerResult],
+    status: str,
+    started: float,
+    variant: str,
+    note: str,
+    spotlighting_only: bool = False,
 ) -> ContextRun:
     verdict = "timeout" if status == "timeout" else "error"
     logger.error("aegis_context sanitizer %s (%s); the request fails closed (TM-S1, TM-R6)", status, note)
     summary = summary_result(
-        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, verdict=verdict, note=note
+        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, verdict=verdict, note=note,
+        spotlighting_only=spotlighting_only,
     )
     return ContextRun(results=(*results, summary), failure=status)
 
@@ -737,6 +748,8 @@ async def _run_context(
         raise RuntimeError("the gateway runtime has no context sanitizer")
     variant = sanitizer.variant
     started = time.perf_counter()
+    if sanitizer.spotlighting_only or runtime.settings.CONTEXT_SPOTLIGHTING_ONLY:
+        return await _run_spotlighting_only(runtime, documents, sanitizer, started)
     screening = tuple(layer for layer in layers if layer.name in SCREENING_LAYERS and layer.enabled)
     results: list[LayerResult] = []
     flags: list[str | None] = []
@@ -842,20 +855,65 @@ async def _run_context(
     # Nit 5: the neutralized text that was screened (H-2) or equals the screened normalized text (nothing removed);
     # prepare() fails closed if its own neutralization does not reproduce it exactly.
     kept_neutralized = tuple(neutralized_texts[i] for i in kept_positions)
-    outcome = await run_budgeted(
+    return await _prepare_context(
+        runtime, sanitizer, flags, results, started,
         lambda: sanitizer.prepare(kept, normalized=kept_texts, neutralized=kept_neutralized),
-        CONTEXT_PREPARE_GUARD_MS, runtime.pool,
     )
+
+
+async def _prepare_context(
+    runtime: GatewayRuntime,
+    sanitizer: ContextSanitizer,
+    flags: Sequence[str | None],
+    results: Sequence[LayerResult],
+    started: float,
+    prepare: Callable[[], PreparedContext],
+) -> ContextRun:
+    """TM-S2 hygiene (unless spotlighting only) and the TM-S3 / TM-S5 wrapping of the kept documents, under the hang guard."""
+    variant = sanitizer.variant
+    arm = sanitizer.spotlighting_only
+    outcome = await run_budgeted(prepare, CONTEXT_PREPARE_GUARD_MS, runtime.pool)
     if outcome.status == "shed":
-        return _context_failure(flags, results, "load_shed", started, variant, "load_shed before prepare")
+        return _context_failure(flags, results, "load_shed", started, variant, "load_shed before prepare", arm)
     if outcome.status != "ok" or not isinstance(outcome.value, PreparedContext):
         status = "timeout" if outcome.status == "timeout" else "internal_error"
-        return _context_failure(flags, results, status, started, variant, f"prepare {outcome.error or outcome.status}")
+        return _context_failure(flags, results, status, started, variant, f"prepare {outcome.error or outcome.status}", arm)
     prepared: PreparedContext = outcome.value
     summary = summary_result(
-        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, prepared=prepared
+        variant=variant, flags=flags, latency_ms=(time.perf_counter() - started) * 1000.0, prepared=prepared,
+        spotlighting_only=arm,
     )
     return ContextRun(wrapped=prepared.wrapped, results=(*results, summary))
+
+
+async def _run_spotlighting_only(
+    runtime: GatewayRuntime, documents: Sequence[ContextDocument], sanitizer: ContextSanitizer, started: float
+) -> ContextRun:
+    """E5 / H5 Option (a), Step 5E.4: wrap every document exactly as received, with no TM-S1 and no TM-S2.
+
+    Eval only. No document is normalized, bundled, token-counted, screened by
+    L1 or L3, re-screened or neutralized, so a delimiter-breakout payload
+    reaches the D0 to D3 wrapping unmodified (prompt-level ingress is
+    untouched and has already admitted the prompt). `ContextSanitizer.prepare`
+    still runs on the IP-7 pool under the 30 s hang guard to apply the TM-S3
+    nonce (and its fail-closed checks), the TM-S5 wrapping and D3 datamarking;
+    the TM-S4 system prompt is unchanged. A mismatch between the sanitizer, the
+    settings and the mode fails closed with the uniform 503 (defense in depth
+    behind `Settings` and `create_app`).
+    """
+    variant = sanitizer.variant
+    arm = True
+    flags: list[str | None] = [None] * len(documents)
+    if runtime.settings.GATEWAY_MODE != SPOTLIGHTING_ONLY_MODE or not (
+        sanitizer.spotlighting_only and runtime.settings.CONTEXT_SPOTLIGHTING_ONLY
+    ):
+        return _context_failure(
+            flags, (), "internal_error", started, variant,
+            "spotlighting-only arm refused: eval mode and a matching sanitizer and setting are required", arm,
+        )
+    kept = tuple(enumerate(documents))
+    logger.info("E5/H5 option (a): spotlighting-only arm, %d aegis_context document(s) wrapped unscreened", len(kept))
+    return await _prepare_context(runtime, sanitizer, flags, (), started, lambda: sanitizer.prepare(kept))
 
 
 async def _target_response(

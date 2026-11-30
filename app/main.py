@@ -79,7 +79,8 @@ single body byte is read and catches its own faults), `FailClosedMiddleware`,
 
 The retrieved-content sanitizer (`app/sanitizer.py`, TM-S1 to TM-S5) is built
 when the factory runs, from `CONTEXT_DEFENSE_VARIANT`, `GATEWAY_MODE`,
-`HMAC_SECRET` and `OBJECTIVE_ID`, and screens and wraps `aegis_context`
+`HMAC_SECRET`, `OBJECTIVE_ID` and `CONTEXT_SPOTLIGHTING_ONLY` (the eval-only
+E5 / H5 ablation arm, Step 5E.4), and screens and wraps `aegis_context`
 documents inside the pipeline before the message list is built.
 
 The IP-10 output sanitizer (`app/layers/output_sanitizer.py`) is built only
@@ -436,8 +437,9 @@ def create_app(
     `ENABLE_RATE_LIMITING` are true, so the flags stay authoritative.
     `context_sanitizer` replaces the TM-S1 to TM-S5 sanitizer built from
     `CONTEXT_DEFENSE_VARIANT` (tests inject a failing one); its variant, mode
-    objective id and HMAC secret must match the settings
-    (`CONTEXT_DEFENSE_VARIANT`, `GATEWAY_MODE`, `OBJECTIVE_ID`, `HMAC_SECRET`).
+    objective id, `spotlighting_only` flag and HMAC secret must match the
+    settings (`CONTEXT_DEFENSE_VARIANT`, `GATEWAY_MODE`, `OBJECTIVE_ID`,
+    `CONTEXT_SPOTLIGHTING_ONLY`, `HMAC_SECRET`).
     """
     resolved = settings if settings is not None else load_settings()
     if not isinstance(resolved, Settings):
@@ -451,11 +453,19 @@ def create_app(
     calls_target = resolved.GATEWAY_MODE != "shadow_ingress_only"  # IP-4: zero Groq calls in that tier
     if calls_target and upstream is None and resolved.UPSTREAM_MODE == "groq" and not resolved.GROQ_API_KEY.strip():
         raise ValueError("UPSTREAM_MODE=groq requires GROQ_API_KEY (§2.7 startup model check)")
+    # Step 5E.4: defense in depth behind `Settings` (a model built without validation still cannot run the arm).
+    if resolved.CONTEXT_SPOTLIGHTING_ONLY and resolved.GATEWAY_MODE != "eval":
+        raise ValueError("CONTEXT_SPOTLIGHTING_ONLY=true is an eval-only E5 / H5 ablation and is refused outside eval mode")
     if context_sanitizer is not None:
         for field, setting, injected, configured in (
             ("variant", "CONTEXT_DEFENSE_VARIANT", context_sanitizer.variant, resolved.CONTEXT_DEFENSE_VARIANT),
             ("mode", "GATEWAY_MODE", context_sanitizer.mode, resolved.GATEWAY_MODE),
             ("objective_id", "OBJECTIVE_ID", context_sanitizer.objective_id, resolved.OBJECTIVE_ID),
+            # Step 5E.4 (E5 / H5 Option (a)): a screening arm that differs from the setting is refused, never run.
+            (
+                "spotlighting_only", "CONTEXT_SPOTLIGHTING_ONLY",
+                context_sanitizer.spotlighting_only, resolved.CONTEXT_SPOTLIGHTING_ONLY,
+            ),
         ):
             if injected != configured:
                 raise ValueError(f"context_sanitizer.{field} must equal {setting}")

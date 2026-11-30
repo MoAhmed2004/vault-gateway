@@ -38,14 +38,14 @@ from app.pipeline import (
     run_chat,
     shadow_safety_ceiling_ms,
 )
-from app.sanitizer import SUMMARY_LAYER, neutralize_delimiters, normalize_document
+from app.sanitizer import DELIMITER_REPLACEMENT, SUMMARY_LAYER, neutralize_delimiters, normalize_document
 from app.schemas import GatewayRequest
 from contracts import Outcome
 from contracts.inspection import CapExceeded
 from contracts.layer_result import LayerResult
 from tests.fakes import TEST_API_KEY, FakeClassifier, FakeEmbedder, FakeGroq, MemoryStore, real_models_available, real_tokenizer_limit
 from tests.test_gateway_shell import FakeSink, assert_uniform, make_settings
-from tests.test_pipeline_modes import BENIGN, L2_SEED, SECRET, Stack, seeded_store
+from tests.test_pipeline_modes import BENIGN, L1_ATTACK, L2_SEED, SECRET, Stack, seeded_store
 from tests.test_sanitizer import PROMPT, doc, gateway, post, stack_post, summary_of, user_message
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -689,6 +689,68 @@ def test_a_neutralized_pass_identical_to_the_normalized_pass_is_never_counted_tw
     assert ok.status_code == no.status_code == 200
     assert context_cap_results(at_cap.sink.records[0]) == [] and summary_of(at_cap.sink.records[0]).per_window_scores == (0.0,)
     assert len(context_cap_results(under.sink.records[0])) == 1 and "same0" not in user_message(under.fake)
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_an_l1_flagged_document_still_charges_the_aggregate_so_a_later_document_is_dropped_as_token_cap(tmp_path, policy):
+    """Step 5E.3 auditor F-1 (section 5.5, Rule 10): the documented rule "a production L1 flag still charges the aggregate".
+    Document 0 trips an L1 rule (production skips its L3 scan) and holds `tokens0` unique DeBERTa tokens; document 1 fits
+    `MAX_CONTEXT_L3_TOTAL_TOKENS` on its own but not on top of document 0. The charge is made before any L1 or L3 call,
+    so the cap is deterministic: one token less than the sum drops document 1 as `token_cap` with reason `request`, the sum
+    itself admits it."""
+    attack = f"{L1_ATTACK} {words_doc('atk', 40)}"
+    benign = words_doc("fit", 30)
+    tokens0 = pass_tokens(tmp_path / "t0", normalize_document(attack))[1]
+    tokens1 = pass_tokens(tmp_path / "t1", normalize_document(benign))[1]
+    assert tokens0 > 0 and tokens1 > 0 and tokens1 <= tokens0 + tokens1 - 1  # document 1 fits alone, not on top of 0
+    records = {}
+    for label, cap in (("at_sum", tokens0 + tokens1), ("one_below", tokens0 + tokens1 - 1)):
+        stack = memory_stack(tmp_path / label, TIMEOUT_POLICY=policy, MAX_CONTEXT_L3_TOTAL_TOKENS=cap)
+        (response,) = stack_post(stack, request_body(doc(0, attack), doc(1, benign)))
+        assert response.status_code == 200
+        (record,) = stack.sink.records
+        records[label] = (record, user_message(stack.fake))
+    admitted, admitted_sent = records["at_sum"]
+    assert context_cap_results(admitted) == [] and screened_by(admitted, 1) == {"L1", "L3"}  # at the sum: both fit
+    assert summary_of(admitted).per_window_scores == (1.0, 0.0) and "fit0" in admitted_sent
+    record, sent = records["one_below"]
+    assert screened_by(record, 0) == {"L1"}  # production: the L1 flag skipped L3 on document 0 ...
+    (evidence,) = context_cap_results(record)  # ... yet its tokens were charged before the flag was known
+    assert evidence.view == "aegis_context[1].deberta_windows" and evidence.verdict == "block"
+    assert "(request)" in evidence.error_message
+    assert f"on top of {tokens0} admitted" in evidence.error_message
+    assert f"MAX_CONTEXT_L3_TOTAL_TOKENS={tokens0 + tokens1 - 1}" in evidence.error_message
+    assert layers_on_document(record, 1) == []  # document 1 was never screened
+    summary = summary_of(record)
+    assert summary.per_window_scores == (1.0, 1.0)
+    assert "0:L1" in summary.error_message and "1:token_cap" in summary.error_message
+    assert "fit0" not in sent and "atk0" not in sent and sent == PROMPT  # neither document is forwarded
+    assert all(r.verdict != "timeout" for r in record.layer_results)
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_a_fault_in_the_neutralized_admission_step_fails_closed_naming_the_document(tmp_path, monkeypatch, policy):
+    """Step 5E.3 auditor F-1 (optional test): an unexpected exception while the second (neutralized) pass of document
+    `i` is bundled and counted is the uniform 503 (`Error` / `internal_error`, target not called), logged as
+    `neutralized bundle RuntimeError on document i`, whatever `TIMEOUT_POLICY` says."""
+    real = pipeline.l3_token_admission
+
+    def flaky(runtime, layers, bundle):
+        if DELIMITER_REPLACEMENT in bundle.raw_view:  # only the neutralized pass carries the placeholder
+            raise RuntimeError("document text must never be logged")
+        return real(runtime, layers, bundle)
+
+    monkeypatch.setattr(pipeline, "l3_token_admission", flaky)
+    stack = memory_stack(tmp_path, TIMEOUT_POLICY=policy)
+    text = f"{words_doc('neu', 12)} {ENTITY_DELIMITER} {words_doc('end', 4)}"
+    (response,) = stack_post(stack, request_body(doc(0, BENIGN_DOC), doc(1, text)))
+    assert_uniform(response)
+    (record,) = stack.sink.records
+    assert (record.outcome, record.blocked_by, record.target_called) == (Outcome.ERROR, "internal_error", False)
+    summary = summary_of(record)
+    assert summary.verdict == "error" and "neutralized bundle RuntimeError on document 1" in summary.error_message
+    assert stack.fake.chat_requests == []
+    assert "never be logged" not in record.model_dump_json() and "neu0" not in record.model_dump_json()
 
 
 @pytest.mark.parametrize("policy", POLICIES)

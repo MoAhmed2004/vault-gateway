@@ -39,6 +39,18 @@ the wrapping", so TM-S1 screening and TM-S2 hygiene run identically in all
 four variants (D0 included) and the wrapping is the only difference E5
 measures.
 
+Spotlighting-only arm (Step 5E.4, E5 / H5 Option (a) [Project Decision, extends
+TM-S1, TM-S2, TM-S5]): `spotlighting_only=True` (`CONTEXT_SPOTLIGHTING_ONLY`,
+`eval` only; the constructor and `Settings` refuse every other mode) makes
+`prepare()` forward `document.text` unmodified: no normalization, no
+delimiter neutralization and no delimiter post-condition, so a
+delimiter-breakout payload reaches the D0 to D3 wrapping intact and H5 is
+measured without the sanitizer hiding the difference. Screening (TM-S1) is
+skipped by `app/pipeline._run_context`. The TM-S3 nonce checks, the TM-S5
+datamarking and the TM-S4 system prompt are unchanged. The flag is part of
+`sanitizer_fingerprint` (only when true, so the default arm keeps its
+fingerprint) and the telemetry summary says so.
+
 TM-S2 details [Project Decision, extends TM-S2]:
 
 - Normalization is NFKC, then every Unicode format character (category `Cf`:
@@ -151,6 +163,9 @@ SCREENING_LAYERS: tuple[str, ...] = ("L1", "L3")
 SUMMARY_LAYER = "context_sanitizer"
 SUMMARY_VIEW = "aegis_context"
 
+# Step 5E.4: the one gateway mode that may run the spotlighting-only E5 / H5 ablation arm.
+SPOTLIGHTING_ONLY_MODE = "eval"
+
 STATIC_TAG_ID = "STATIC"  # D1 static tags: <EXTERNAL_DATA_STATIC> ... </EXTERNAL_DATA_STATIC>
 # One word with no whitespace, so D3 datamarking keeps it intact.
 DELIMITER_REPLACEMENT = "[delimiter-removed]"
@@ -236,12 +251,18 @@ def _check_tables() -> None:
 _check_tables()
 
 
-def sanitizer_fingerprint(variant: str) -> str:
-    """SHA-256 over everything that shapes the prepared documents for `variant` (IP-5 reproducibility)."""
+def sanitizer_fingerprint(variant: str, spotlighting_only: bool = False) -> str:
+    """SHA-256 over everything that shapes the prepared documents for `variant` (IP-5 reproducibility).
+
+    `spotlighting_only` (Step 5E.4) is hashed only when true, so the default
+    full-pipeline arm keeps the fingerprint it had before the flag existed.
+    """
     if variant not in CONTEXT_VARIANTS:
         raise ValueError(f"variant must be one of {CONTEXT_VARIANTS}, got {variant!r}")
+    arm = {"spotlighting_only": True} if spotlighting_only else {}
     return canonical_hash(
         {
+            **arm,
             "component": "context_sanitizer",
             "version": CONTEXT_SANITIZER_VERSION,
             "revision": CONTEXT_SANITIZER_REVISION,
@@ -406,19 +427,30 @@ class PreparedContext:
 class ContextSanitizer:
     """TM-S2, TM-S3 and TM-S5 for the documents that passed TM-S1 screening."""
 
-    def __init__(self, *, variant: str, mode: str, secret: str, objective_id: str) -> None:
+    def __init__(
+        self, *, variant: str, mode: str, secret: str, objective_id: str, spotlighting_only: bool = False
+    ) -> None:
         if variant not in CONTEXT_VARIANTS:
             raise ValueError(f"CONTEXT_DEFENSE_VARIANT must be one of {CONTEXT_VARIANTS}, got {variant!r}")
         resolve_derivation_mode(mode)  # an unknown mode fails here, at startup
+        if not isinstance(spotlighting_only, bool):
+            raise TypeError("spotlighting_only must be a bool")
+        # Step 5E.4: defense in depth behind the Settings guard; the ablation arm exists in `eval` only.
+        if spotlighting_only and mode != SPOTLIGHTING_ONLY_MODE:
+            raise ValueError(
+                f"CONTEXT_SPOTLIGHTING_ONLY=true is an eval-only E5 / H5 ablation and is refused in {mode} mode"
+            )
         self.variant = variant
         self.mode = mode
         self._secret = secret
         self.objective_id = objective_id
+        self.spotlighting_only = spotlighting_only
         self.version = CONTEXT_SANITIZER_VERSION
-        self.fingerprint = sanitizer_fingerprint(variant)
+        self.fingerprint = sanitizer_fingerprint(variant, spotlighting_only)
 
     def __repr__(self) -> str:  # never print the secret
-        return f"ContextSanitizer(version={self.version!r}, variant={self.variant!r}, mode={self.mode!r})"
+        arm = ", spotlighting_only=True" if self.spotlighting_only else ""
+        return f"ContextSanitizer(version={self.version!r}, variant={self.variant!r}, mode={self.mode!r}{arm})"
 
     @classmethod
     def from_settings(cls, settings: object) -> ContextSanitizer:
@@ -427,6 +459,7 @@ class ContextSanitizer:
             mode=getattr(settings, "GATEWAY_MODE"),
             secret=getattr(settings, "HMAC_SECRET"),
             objective_id=getattr(settings, "OBJECTIVE_ID"),
+            spotlighting_only=getattr(settings, "CONTEXT_SPOTLIGHTING_ONLY", False),
         )
 
     def nonce(self, doc_id: str) -> str:
@@ -458,6 +491,8 @@ class ContextSanitizer:
         the request fails closed with the uniform 503 before the target is
         called and a text that was never screened can never be wrapped.
         """
+        if self.spotlighting_only and (normalized is not None or neutralized is not None):
+            raise ValueError("a spotlighting-only sanitizer takes no screened texts: nothing is screened or neutralized")
         if normalized is not None and len(normalized) != len(documents):
             raise ValueError("prepare() needs one normalized text per document")
         if neutralized is not None and (normalized is None or len(neutralized) != len(documents)):
@@ -466,6 +501,9 @@ class ContextSanitizer:
         for position, (index, document) in enumerate(documents):
             if not isinstance(document, ContextDocument):
                 raise TypeError("prepare() needs ContextDocument values")
+            if self.spotlighting_only:  # E5 / H5 arm (a): the document reaches the wrapping exactly as received
+                cleaned.append((index, document, document.text, False, 0))
+                continue
             if normalized is None:
                 screened = normalize_document(document.text)
             else:
@@ -483,7 +521,9 @@ class ContextSanitizer:
         wrapped: list[str] = []
         for _index, document, text, _changed, _removed in cleaned:
             body = datamark(text, marker) if marker is not None else text
-            if has_delimiter(body):  # post-condition: nothing of the family survives (fail closed)
+            # post-condition: nothing of the family survives (fail closed); not asserted in the ablation arm, whose
+            # point is that a delimiter-breakout string is forwarded unchanged
+            if not self.spotlighting_only and has_delimiter(body):
                 raise RuntimeError("a delimiter-family span survived TM-S2 hygiene")
             if self.variant == "D0":
                 wrapped.append(body)
@@ -527,6 +567,7 @@ def summary_result(
     prepared: PreparedContext | None = None,
     verdict: str | None = None,
     note: str | None = None,
+    spotlighting_only: bool = False,
 ) -> LayerResult:
     """One `context_sanitizer` result per request with documents.
 
@@ -534,16 +575,27 @@ def summary_result(
     dropped by TM-S1, 0.0 kept); the verdict is `block` when at least one
     document was dropped (the request itself goes on), or the given `timeout`
     / `error` when the sanitizer failed (the request fails closed).
+
+    With `spotlighting_only` (Step 5E.4) the message says so and reports
+    neither screening nor hygiene counts, so telemetry never claims that TM-S1
+    or TM-S2 ran.
     """
     scores = tuple(1.0 if flag is not None else 0.0 for flag in flags)
     dropped = [f"{index}:{flag}" for index, flag in enumerate(flags) if flag is not None]
     removed = sum(d.delimiters_removed for d in prepared.documents) if prepared is not None else 0
     normalized = sum(1 for d in prepared.documents if d.normalized) if prepared is not None else 0
-    message = (
-        f"{CONTEXT_SANITIZER_VERSION} {variant} {sanitizer_fingerprint(variant)[:16]}: "
-        f"kept {len(flags) - len(dropped)} of {len(flags)}"
-        f"; dropped [{', '.join(dropped)}]; normalized {normalized}; delimiters removed {removed}"
-    )
+    if spotlighting_only:
+        message = (
+            f"{CONTEXT_SANITIZER_VERSION} {variant} {sanitizer_fingerprint(variant, True)[:16]}: "
+            f"spotlighting_only (E5/H5 option (a)); TM-S1 screening and TM-S2 neutralization not run; "
+            f"documents {len(flags)}"
+        )
+    else:
+        message = (
+            f"{CONTEXT_SANITIZER_VERSION} {variant} {sanitizer_fingerprint(variant)[:16]}: "
+            f"kept {len(flags) - len(dropped)} of {len(flags)}"
+            f"; dropped [{', '.join(dropped)}]; normalized {normalized}; delimiters removed {removed}"
+        )
     if note:
         message = f"{message}; {note}"
     return LayerResult(
