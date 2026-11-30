@@ -34,6 +34,10 @@ budgets are per unique window (`L2_BUDGET_PER_WINDOW_MS`,
 `L3_BUDGET_PER_WINDOW_MS`, calibrated on this machine); `layer_budget_ms()`
 and `total_budget_ms()` hold the formulas. The Step 5E names `L2_BUDGET_MS`
 and `L3_BUDGET_MS` are refused when set.
+
+Step 5E.2 (Tradeoff 1 option (b), TM-R1, IP-7, LLM10): `MAX_L3_TOTAL_TOKENS`
+(default 6144, a positive integer) is the pre-inference admission cap on the
+DeBERTa tokens of the prompt's unique L3 windows; see `app/pipeline.run_chat`.
 """
 
 from __future__ import annotations
@@ -250,6 +254,16 @@ class Settings(BaseSettings):
     MAX_WINDOWS_PER_VIEW: PositiveInt = 16
     MAX_CONTEXT_DOCS: PositiveInt = 4
     MAX_CONTEXT_DOC_CHARS: PositiveInt = 1500
+    # Pre-inference L3 token admission cap [Project Decision, extends TM-R1, IP-7; LLM10; Step 5E.2 Tradeoff 1
+    # option (b)]: the largest total of DeBERTa tokens over the unique windows of the prompt's L3 plan (both views,
+    # identical windows once, special tokens counted). Deterministic from the bundle, checked before any L2 or L3
+    # call is submitted; over the cap is `Blocked-ingress` / `window_cap` with the uniform 503 under every
+    # TIMEOUT_POLICY (an input cap, never a timeout, so P-degrade cannot admit around it), in every gateway mode.
+    # 6144 clears a 4,000 character prose prompt (1,593 tokens), the largest Base64 mix (4,671), the M-1 probes and
+    # real JSON or hash-list text (5,839 and 5,536), and refuses a 4,000 character token-dense flood (12,564):
+    # worst-case L3 hold per request 6,144 tokens x 5.313 ms p99 = 32.6 s, against 102.72 s of budget ceiling (AGENTS.md
+    # Rule 8). The L3 layer must be enabled for it to apply.
+    MAX_L3_TOTAL_TOKENS: PositiveInt = 6144
 
     # Time budgets (TM-R2, defaults) and P-degrade tightening (TM-R3). Step 5E.1 per-window model (Step 5E audit
     # Open Decisions A and B, findings M-1 and M-2): L1 and L4 are per call; an L2 or L3 call gets

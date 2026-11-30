@@ -146,6 +146,27 @@ def unique_window_count(bundle: InspectionBundle, tokenizer: str) -> int:
         return 0
 
 
+def unique_window_token_count(
+    bundle: InspectionBundle, tokenizer: str, count_tokens: Callable[[str], int]
+) -> tuple[int, int]:
+    """(unique windows, total tokens) of `tokenizer`'s plan over both views, from the bundle alone (Step 5E.2).
+
+    The same distinct window texts a full scan infers (`unique_window_texts`),
+    so a decoded view equal to the raw view, or a window repeated by overlap or
+    padding, is counted once, exactly as the layer scores it. `count_tokens`
+    is the tokenizer limit's own counter (special tokens included), the one the
+    IP-2 sub-window split used, so every unique window is at most the model's
+    token limit and the total is the real inference input of a full scan. No
+    model runs: it is known before any L2 or L3 call is submitted. A bundle
+    with no plan for `tokenizer` counts (0, 0).
+    """
+    try:
+        texts = unique_window_texts(plan_views(bundle, tokenizer))
+    except KeyError:
+        return 0, 0
+    return len(texts), sum(count_tokens(text) for text in texts)
+
+
 def windowed_budget_ms(per_window_ms: float, windows: int) -> float:
     """The TM-R2 budget of one windowed layer call: `per_window_ms * max(1, windows)` (Step 5E.1)."""
     if per_window_ms <= 0:

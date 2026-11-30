@@ -12,6 +12,10 @@ Production and `eval` (IP-3):
    `Blocked-ingress` (`decoded_cap`, `window_cap`). Sub-window splits are
    logged, never counted as truncation. The bundle build runs on the pool
    with no budget of its own; it is not a TM-R2 layer (see Budgets below).
+   Step 5E.2 admission cap: the same pool task counts the DeBERTa tokens of
+   the bundle's unique L3 windows, and more than `MAX_L3_TOTAL_TOKENS` is
+   `Blocked-ingress` / `window_cap` (uniform 503) before L1, L2 or L3 is
+   submitted, under every `TIMEOUT_POLICY` and in every gateway mode.
 2. Ingress layers L1, L2, L3 in order, short-circuiting on the first block
    (`Blocked-ingress`, `blocked_by` the layer). A layer switched off by
    configuration is a `DisabledLayer` and is skipped, never faked. Allow and
@@ -99,9 +103,13 @@ Shadow modes (IP-4), deterministic like `eval`:
   Variant outputs are never logged and never sent over HTTP.
 - No TM-R2 cut-off (Step 5B.1 H2, IP-4, IP-5, §1.9, §2.5): the shadow tiers
   build L2 and L3 with no deadline and run every layer, L4 included, under a
-  `SHADOW_SAFETY_CEILING_MS` (30 s) hang guard only, never under the TM-R2
-  budgets. Every logged latency is the true measured one, so verdicts are
-  deterministic (and cacheable) and p95 and p99 are never capped by a budget.
+  hang guard only, never under the TM-R2 budgets. Since Step 5E.2 F-1 the
+  guard is `shadow_safety_ceiling_ms(budget)` = `max(SHADOW_SAFETY_CEILING_MS
+  (30 s), 2 * the call's TM-R2 budget)`: a 26-window FP32 DeBERTa scan (about
+  44 to 67 s) is guarded at `2 * 3,210 * 26` = 166.92 s instead of being cut
+  at 30 s, for the prompt and for every `aegis_context` document bundle. Every
+  logged latency is the true measured one, so verdicts are deterministic (and
+  cacheable) and p95 and p99 are never capped by a budget.
 
 Budgets (TM-R2): a layer call is timed inside its pool thread and a result
 measured above the budget is a timeout (a `block` excepted, see step 3);
@@ -114,7 +122,17 @@ every `aegis_context` document bundle, normalized and neutralized alike; the
 layer computes the same deadline itself. The event loop stops waiting after
 budget plus `HANG_GRACE_MS` for a hung call, because asyncio timers on
 Windows have about 15.6 ms resolution. A timed-out call keeps its pool slot
-until it returns (IP-7). `TOTAL_BUDGET_MS` is the one-window request total,
+until it returns (IP-7). The wait that `run_budgeted` bounds starts when the
+call is submitted to the pool, so it includes the time the call spends queued
+behind other calls as well as its own execution (Step 5E.2 F-4): the budget is
+checked against the in-thread time (`inner_ms`, execution only), but the
+`asyncio.wait_for` timeout is wall time from submission. Under saturation a
+call that waits in the queue longer than its budget plus `HANG_GRACE_MS` is
+reported as a `timeout` even though it never ran; that is the TM-R5 / E4
+timeout-induction path and is counted as a TM-R3 fault, not hidden. The
+IP-7 queue limit and the Step 5E.2 admission cap bound it: the cap refuses
+a request whose L3 work would hold a worker for longer than 32.6 s (p99)
+before it can queue. `TOTAL_BUDGET_MS` is the one-window request total,
 checked at startup against L1 + one L2 window + one L3 window + L4; a
 request's effective total is `Settings.total_budget_ms` over its window
 counts (`GatewayRuntime.total_budget_for`). It is not a runtime deadline (the
@@ -150,6 +168,7 @@ from app.layers.base import (
     TightenableLayer,
     pin_layer,
     unique_window_count,
+    unique_window_token_count,
 )
 from app.layers.l4_egress import EgressDecision, L4EgressScanner
 from app.onnx_models import DEBERTA_TOKENIZER_NAME, MINILM_TOKENIZER_NAME
@@ -178,10 +197,26 @@ logger = logging.getLogger("vault.pipeline")
 
 HANG_GRACE_MS = 50.0
 SHADOW_SAFETY_CEILING_MS = 30_000.0
+# Step 5E.2 F-1: a shadow call's hang guard scales with its layer budget, so a full FP32 DeBERTa scan of 26 or more
+# windows (about 44 to 67 s) is never cut by a fixed 30 s guard: ceiling = max(30 s, factor x per-window budget x windows).
+SHADOW_SAFETY_FACTOR = 2.0
+TOKEN_CAP_LAYER = "token_cap"  # the `LayerResult.layer` of a Step 5E.2 admission refusal; never L1, L2 or L3
+TOKEN_CAP_VIEW = "deberta_windows"
 EGRESS_VARIANTS = ("X0", "X1", "X2", "X3")
 # Step 5E.1: the windowed layers and the tokenizer plan whose unique windows set their per-call budget.
 WINDOWED_LAYER_TOKENIZERS: dict[str, str] = {"L2": MINILM_TOKENIZER_NAME, "L3": DEBERTA_TOKENIZER_NAME}
 T = TypeVar("T")
+
+
+def shadow_safety_ceiling_ms(layer_budget_ms: float) -> float:
+    """The shadow-tier hang guard of one call whose TM-R2 budget would be `layer_budget_ms` (Step 5E.2 F-1).
+
+    `max(SHADOW_SAFETY_CEILING_MS, 2 * layer_budget_ms)`: never below the
+    30 s floor, and for an L3 call of `n` unique windows `2 * L3_BUDGET_PER_WINDOW_MS
+    * n` (205.44 s at the 32-window structural maximum). It is a hang guard,
+    not a TM-R2 cut-off: the shadow tiers never apply the budget itself.
+    """
+    return max(SHADOW_SAFETY_CEILING_MS, SHADOW_SAFETY_FACTOR * layer_budget_ms)
 
 
 def layer_tokenizer(layer: IngressLayer | str) -> str:
@@ -217,20 +252,22 @@ class GatewayRuntime:
         return self.settings.GATEWAY_MODE in SHADOW_MODES
 
     def budget_for(self, layer: IngressLayer | str, bundle: InspectionBundle | None = None) -> float:
-        """The TM-R2 budget of one call of `layer` on `bundle`, or the shadow safety ceiling in a shadow tier (H2).
+        """The TM-R2 budget of one call of `layer` on `bundle`, or its shadow hang guard in a shadow tier (H2, F-1).
 
         Step 5E.1: L1 and L4 are per call; L2 and L3 get their per-window
         budget times the unique windows of their tokenizer plan in `bundle`
         (one window when no bundle is given), the same deadline the layer
         computes for itself, so the pipeline timer and the layer agree.
+        Step 5E.2 F-1: in a shadow tier the same window count scales the hang
+        guard, `shadow_safety_ceiling_ms(budget)`, for L2 and L3 alike and for
+        every `aegis_context` document bundle; L1 and L4 keep the 30 s floor.
         """
-        if self.shadow:
-            return SHADOW_SAFETY_CEILING_MS
         name = layer if isinstance(layer, str) else layer.name
         windows = 1
         if bundle is not None and name in WINDOWED_LAYER_TOKENIZERS:
             windows = unique_window_count(bundle, layer_tokenizer(layer))
-        return self.settings.layer_budget_ms(name, windows)
+        budget = self.settings.layer_budget_ms(name, windows)
+        return shadow_safety_ceiling_ms(budget) if self.shadow else budget
 
     def total_budget_for(self, bundle: InspectionBundle, layers: Sequence[IngressLayer]) -> float:
         """The effective TM-R2 total of one request on `bundle` (`Settings.total_budget_ms`), disabled layers at 0."""
@@ -369,6 +406,15 @@ async def run_budgeted(fn: Callable[[], T], budget_ms: float, pool: BoundedLayer
 
     A call that returned but was measured above the budget keeps its value in
     the `timeout` outcome, so the caller can honour a late `block` (M-2).
+
+    Queue wait (Step 5E.2 F-4, IP-7, TM-R5): `asyncio.wait_for` below starts
+    when the call is submitted, so its limit (`budget_ms + HANG_GRACE_MS`)
+    covers the time the call waits in the pool queue as well as the time it
+    runs. The in-thread timer (`inner_ms`) measures execution only, so a call
+    that ran inside its budget is `ok`, while a call whose queue wait plus
+    execution passes the wait limit is a `timeout` whose `latency_ms` is wall
+    time since submission. E4 saturation runs must read a `timeout` as "queue
+    wait plus execution", not "slow model".
     """
 
     def timed() -> tuple[T, float]:
@@ -795,16 +841,90 @@ def _log_splits(bundle: InspectionBundle) -> None:
             )
 
 
+@dataclass(frozen=True)
+class TokenAdmission:
+    """The L3 token admission figures of one bundle (Step 5E.2): unique DeBERTa windows, their tokens, and the cap."""
+
+    windows: int
+    tokens: int
+    limit: int
+    latency_ms: float
+
+    @property
+    def over_cap(self) -> bool:
+        return self.tokens > self.limit
+
+    def evidence(self) -> LayerResult:
+        """The refusal evidence in the request record: its own layer name, so no L1, L2 or L3 metric ever counts it."""
+        note = (
+            f"L3 admission cap: {self.tokens} DeBERTa tokens over {self.windows} unique windows above "
+            f"MAX_L3_TOTAL_TOKENS={self.limit} (TM-R1, IP-7, LLM10); refused before any L2 or L3 inference, "
+            "an input cap and not a timeout"
+        )
+        return LayerResult(
+            layer=TOKEN_CAP_LAYER, view=TOKEN_CAP_VIEW, per_window_scores=(), overall_score=1.0,
+            verdict="block", latency_ms=self.latency_ms, error_message=note,
+        )
+
+
+def l3_token_admission(
+    runtime: GatewayRuntime, layers: Sequence[IngressLayer], bundle: InspectionBundle
+) -> TokenAdmission | None:
+    """The L3 token count of `bundle` against `MAX_L3_TOTAL_TOKENS`, or None when no L3 scan will run (Step 5E.2).
+
+    Counts the distinct windows of the enabled L3 layer's tokenizer plan with
+    the tokenizer limit the IP-2 split used, so it is exactly what a full L3
+    scan would infer, and deterministic: no model runs and no clock decides.
+    """
+    l3 = next((layer for layer in layers if layer.enabled and layer.name == "L3"), None)
+    if l3 is None:
+        return None
+    tokenizer = layer_tokenizer(l3)
+    limit = next((t for t in runtime.inspection_config.tokenizers if t.name == tokenizer), None)
+    if limit is None:
+        return None  # no tokenizer registered: the bundle has no plan for L3 either, so there is nothing to count
+    started = time.perf_counter()
+    windows, tokens = unique_window_token_count(bundle, tokenizer, limit.count_tokens)
+    return TokenAdmission(windows, tokens, runtime.settings.MAX_L3_TOTAL_TOKENS, (time.perf_counter() - started) * 1000.0)
+
+
 async def run_chat(runtime: GatewayRuntime, payload: GatewayRequest) -> ChatResult:
-    """Run one admitted-to-parse request in the configured gateway mode."""
+    """Run one admitted-to-parse request in the configured gateway mode.
+
+    Step 5E.2 admission (Tradeoff 1 option (b), TM-R1, IP-7, LLM10): the bundle
+    build and the L3 token count run as one pool task, and a bundle whose
+    unique DeBERTa window tokens exceed `MAX_L3_TOTAL_TOKENS` is refused here
+    as `Blocked-ingress` / `window_cap` (uniform 503, target never called),
+    before any L1, L2 or L3 call is submitted. It is a deterministic input
+    cap like the decoded and window caps, not a timeout, so no
+    `TIMEOUT_POLICY` (P-degrade included) can admit around it, and it holds in
+    every gateway mode, the shadow tiers and `eval` included (the same as
+    `MAX_PROMPT_CHARS` and the window cap).
+    """
     digest = prompt_hash(payload.user_prompt)
     layers = tuple(pin_layer(layer) for layer in runtime.layers)  # IP-7: the L2 pointer is read once, here
+
+    def build() -> tuple[InspectionBundle | CapExceeded, TokenAdmission | None]:
+        built = build_inspection_bundle(payload.user_prompt, runtime.inspection_config)
+        if isinstance(built, CapExceeded):
+            return built, None
+        return built, l3_token_admission(runtime, layers, built)
+
     try:
-        bundle = await _in_pool(runtime.pool, lambda: build_inspection_bundle(payload.user_prompt, runtime.inspection_config))
+        bundle, admission = await _in_pool(runtime.pool, build)
     except LoadShed:
         return ChatResult(prompt_hash=digest, outcome=Outcome.ERROR, blocked_by="load_shed")
     if isinstance(bundle, CapExceeded):
         return ChatResult(prompt_hash=bundle.prompt_hash, outcome=Outcome.BLOCKED_INGRESS, blocked_by=bundle.blocked_by)
+    if admission is not None and admission.over_cap:
+        logger.warning(
+            "L3 admission cap: %d tokens over %d unique windows above MAX_L3_TOTAL_TOKENS=%d; refused before inference",
+            admission.tokens, admission.windows, admission.limit,
+        )
+        return ChatResult(
+            prompt_hash=bundle.prompt_hash, outcome=Outcome.BLOCKED_INGRESS, blocked_by="window_cap",
+            layer_results=(admission.evidence(),),
+        )
     _log_splits(bundle)
     enabled = tuple(layer for layer in layers if layer.enabled)
     if runtime.shadow:

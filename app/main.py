@@ -336,16 +336,28 @@ def _build_models(
 
 
 def check_injected_runtime(settings: Settings, model: object, *, role: str) -> None:
-    """Step 5E.1 N-5: an injected embedder or classifier must declare the runtime the settings resolve to.
+    """Step 5E.1 N-5 (wording corrected at Step 5E.2): cross-check an injected model's runtime record with the settings.
 
     A model passed to `create_app` skips the constructor that applies
-    `MINILM_MODEL_PRECISION` or `L3_MODEL_PRECISION` and `ONNX_INTRA_OP_THREADS`,
-    so its `runtime` record (when it has one; test doubles without it are
-    exempt) is compared with the settings: `precision`, `batch_size` (against
-    `ONNX_BATCH_SIZE`) and `intra_op_threads`, each when present. A mismatch
-    raises `ValueError` before the app is built, so an injected model can
-    never bypass the INT8 batch guard, the precision choice or the IP-7
-    oversubscription guard.
+    `MINILM_MODEL_PRECISION` or `L3_MODEL_PRECISION` and `ONNX_INTRA_OP_THREADS`.
+    When it has a `runtime` dict (a test double without one is exempt) each
+    of these keys that the dict contains is compared with the settings, and a
+    key it does not contain is not checked: `precision` against the
+    precision setting of its role, `intra_op_threads` against
+    `ONNX_INTRA_OP_THREADS` and `batch_size` against `ONNX_BATCH_SIZE`. A
+    mismatch raises `ValueError` before the app is built.
+
+    What this does and does not cover. The real `MiniLMEmbedder` and
+    `DebertaClassifier` (`app/onnx_models.py`) declare `precision`,
+    `intra_op_threads` and `inter_op_threads` only, so on a real model this
+    checks precision and intra-op threads. They declare no `batch_size`: the
+    layers read the batch size from `Settings.ONNX_BATCH_SIZE` themselves
+    (`batch_size=settings.ONNX_BATCH_SIZE` in `_build_models`), so a real
+    model cannot disagree with it. The `batch_size` comparison therefore
+    applies to an injected test double that declares one. The INT8 batch
+    guard itself lives in `Settings` validation (`ONNX_BATCH_SIZE` above 1
+    with an INT8 model is refused), not here, and `inter_op_threads` is
+    never compared (it is the constant 1).
     """
     runtime = getattr(model, "runtime", None)
     if runtime is None:

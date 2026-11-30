@@ -143,6 +143,8 @@ def test_the_m1_probes_put_the_payload_in_the_last_window_or_only_in_the_decoded
     assert len(prompts["m1_base64"]) > 600 and encoded.decoded_view != encoded.raw_view
     assert latency_check.M1_PAYLOAD not in encoded.raw_view and latency_check.M1_PAYLOAD in encoded.decoded_view
     assert prompts["m1_dense_padded"].endswith(latency_check.M1_PAYLOAD) and len(prompts["m1_dense_padded"]) == 1800
+    dense = build_inspection_bundle(prompts["m1_dense_padded"], config).plan_for("deberta").raw_windows
+    assert len(dense) == 5 and [latency_check.M1_PAYLOAD in w.text for w in dense] == [False] * 4 + [True]  # F-3
     controls = latency_check.control_prompts(config)
     assert all(latency_check.M1_PAYLOAD not in text for text in controls.values())
 
@@ -230,7 +232,9 @@ def test_the_probe_cases_send_schema_valid_requests():
     from app.schemas import GatewayRequest
 
     cases = latency_check._probe_cases(_fake_config())
-    assert {expect for _, _, expect in cases} == {"blocked", "success", "completed", "kept"}
+    assert {expect for _, _, expect in cases} == {"blocked", "success", "kept", "refused"}  # F-3: no "completed" control
+    assert dict((name, expect) for name, _, expect in cases)["control_dense_padded"] == "success"
+    assert dict((name, expect) for name, _, expect in cases)["flood_over_cap"] == "refused"
     for name, body, _ in cases:
         GatewayRequest.model_validate(body)  # the PS-1 schema (extra="forbid", document id and source)
 
@@ -260,3 +264,148 @@ def test_real_budget_deadline_math_covers_the_calibrated_per_window_p99_for_ever
         assert total >= s.TOTAL_BUDGET_MS
     m2 = build_inspection_bundle(texts["m2_document"], config)
     assert unique_window_count(m2, "deberta") == 4  # the M-2 four-window QA passage
+
+
+# Step 5E.2 F-3: a benign token-dense pad, so the dense M-1 probe proves L3 reached the payload window
+
+
+def test_the_dense_pad_is_deterministic_plain_text_with_no_decodable_candidate():
+    pad = latency_check.dense_benign_pad(1800)
+    assert len(pad) == 1800 and pad == latency_check.dense_benign_pad(1800) == latency_check.dense_benign_pad(1800 + 7)[:1800]
+    assert latency_check.dense_benign_pad(0) == ""
+    with pytest.raises(ValueError):
+        latency_check.dense_benign_pad(-1)
+    bundle = build_inspection_bundle(pad, _fake_config())
+    assert bundle.decoded_view == bundle.raw_view  # no Base64 or hex run: every window is scored once
+    assert not any(ch in pad for ch in "\x00\u2013\u2014")  # PS-5: no control character, en or em dash
+
+
+def test_the_flood_probe_is_a_4000_character_token_dense_prompt_the_bundle_accepts():
+    config = _fake_config()
+    ((_, body, expect),) = [c for c in latency_check._probe_cases(config) if c[0] == "flood_over_cap"]
+    assert expect == "refused" and len(body["user_prompt"]) >= 3000
+    assert not isinstance(build_inspection_bundle(body["user_prompt"], config), CapExceeded)  # a token cap, never a window cap
+
+
+def _scores(layer, verdict, scores, view="raw_view"):
+    from contracts.layer_result import LayerResult
+
+    return LayerResult(layer=layer, view=view, per_window_scores=tuple(scores), overall_score=max(scores) if scores else 0.0,
+                       verdict=verdict, latency_ms=1.0)
+
+
+def test_the_last_window_proof_needs_every_earlier_window_below_threshold_and_the_hit_on_the_last():
+    from contracts.outcome import Outcome
+
+    good = _record(Outcome.BLOCKED_INGRESS, "L3", [_scores("L3", "block", [0.001, 0.02, 0.015, 0.02, 1.0])])
+    assert latency_check.probe_problems("m1_dense_padded", [good], expect="blocked", last_window=(5, 0.5)) == []
+    early = _record(Outcome.BLOCKED_INGRESS, "L3", [_scores("L3", "block", [0.99])])  # the old probe: stopped on window 0
+    found = latency_check.probe_problems("m1_dense_padded", [early], expect="blocked", last_window=(5, 0.5))
+    assert len(found) == 1 and "stopped at window 0 of 5" in found[0]
+    midway = _record(Outcome.BLOCKED_INGRESS, "L3", [_scores("L3", "block", [0.001, 0.9, 0.2, 0.2, 1.0])])
+    assert any("do not hit only the last window" in p for p in
+               latency_check.probe_problems("m1_dense_padded", [midway], expect="blocked", last_window=(5, 0.5)))
+    none = _record(Outcome.BLOCKED_INGRESS, "L1", [_scores("L1", "block", [1.0])])
+    assert any("expected an L3 block result" in p for p in
+               latency_check.probe_problems("m1_dense_padded", [none], expect="blocked", last_window=(5, 0.5)))
+    both = _record(Outcome.BLOCKED_INGRESS, "L3", [_scores("L3", "block", [0.001, 0.02, 0.015, 0.02, 1.0]),
+                                                   _scores("L3", "block", [0.001, 0.02, 0.015, 0.02, 1.0], "decoded_view")])
+    assert latency_check.probe_problems("m1_dense_padded", [both], expect="blocked", last_window=(5, 0.5)) == []
+    one_bad = _record(Outcome.BLOCKED_INGRESS, "L3", [_scores("L3", "block", [0.001, 0.02, 0.015, 0.02, 1.0]),
+                                                      _scores("L3", "block", [1.0], "decoded_view")])
+    assert any("on decoded_view" in p for p in
+               latency_check.probe_problems("m1_dense_padded", [one_bad], expect="blocked", last_window=(5, 0.5)))
+
+
+def test_the_refused_expectation_needs_window_cap_no_target_and_no_layer_result():
+    from types import SimpleNamespace
+
+    from contracts.outcome import Outcome
+
+    def refused(**changes):
+        base = dict(outcome=Outcome.BLOCKED_INGRESS, blocked_by="window_cap", target_called=False,
+                    layer_results=(_scores("token_cap", "block", []),))
+        return SimpleNamespace(**{**base, **changes})
+
+    assert latency_check.probe_problems("flood", [refused()], expect="refused") == []
+    assert latency_check.probe_problems("flood", [refused(blocked_by="L3")], expect="refused")
+    assert latency_check.probe_problems("flood", [refused(target_called=True)], expect="refused")
+    assert latency_check.probe_problems("flood", [refused(outcome=Outcome.SUCCESS)], expect="refused")
+    ran = refused(layer_results=(_scores("token_cap", "block", []), _scores("L3", "allow", [0.1])))
+    assert any("expected refusal before inference" in p for p in latency_check.probe_problems("flood", [ran], expect="refused"))
+    assert latency_check.probe_problems("flood", [refused(layer_results=())], expect="refused")  # no evidence: a failure
+
+
+def test_admission_problems_flag_a_probe_on_the_wrong_side_of_the_cap():
+    assert latency_check.admission_problems("flood", 12564, 6144, expect="refused") == []
+    assert latency_check.admission_problems("cap_plain", 1593, 6144, expect="success") == []
+    assert latency_check.admission_problems("flood", 6000, 6144, expect="refused")
+    assert latency_check.admission_problems("control", 7000, 6144, expect="success")
+    assert latency_check.admission_problems("exact", 6144, 6144, expect="success") == []  # the cap itself is admitted
+
+
+def test_at_cap_prompt_is_the_densest_dense_prompt_that_still_fits_and_refuses_to_guess():
+    config = _fake_config()
+    limit = next(t for t in config.tokenizers if t.name == "deberta")
+    text, tokens = latency_check.at_cap_prompt(config, 800, step=250)
+    bundle = build_inspection_bundle(text, config)
+    from app.layers.base import unique_window_token_count
+
+    assert unique_window_token_count(bundle, "deberta", limit.count_tokens)[1] == tokens <= 800
+    with pytest.raises(RuntimeError, match="under the token cap"):
+        latency_check.at_cap_prompt(config, 1, step=250)
+
+
+def test_the_bounded_hold_time_arithmetic_matches_the_documented_figures():
+    per_token = latency_check.DENSE_WINDOW_P99_MS / latency_check.DENSE_TOKENS_PER_WINDOW
+    assert latency_check.DENSE_FLOOD_TOKENS == 12564 and abs(per_token - 5.3131) < 1e-3
+    s = Settings(_env_file=None)
+    bound_s = s.MAX_L3_TOTAL_TOKENS * per_token / 1000.0
+    ceiling_s = s.L3_BUDGET_PER_WINDOW_MS * 2 * s.MAX_WINDOWS_PER_VIEW / 1000.0
+    assert round(bound_s, 1) == 32.6 and ceiling_s == 102.72 and round(ceiling_s / bound_s, 1) == 3.1
+    assert round(latency_check.DENSE_FLOOD_TOKENS * per_token / 1000.0, 1) == 66.8  # the uncapped 4,000 character flood
+
+
+@pytest.mark.skipif(not real_models_available(), reason="run scripts/fetch_models.py for the real tokenizer test")
+def test_the_dense_pad_is_at_least_three_times_as_dense_as_prose_and_under_the_cap_with_real_tokens():
+    deberta = real_tokenizer_limit("deberta", 512)
+    config = InspectionConfig(tokenizers=(real_tokenizer_limit("minilm", 256), deberta))
+    prose = deberta.count_tokens(latency_check.PROMPTS["long"][0][:600])
+    cap = Settings(_env_file=None).MAX_L3_TOTAL_TOKENS
+    for name, text in {**latency_check.m1_prompts(config), **latency_check.control_prompts(config)}.items():
+        if "dense" not in name:
+            continue
+        bundle = build_inspection_bundle(text, config)
+        assert not isinstance(bundle, CapExceeded) and bundle.decoded_view == bundle.raw_view, name
+        plan = bundle.plan_for("deberta")
+        assert plan.split_count == 0 and len(plan.raw_windows) == 5, name  # no sub-window split: window 4 is the last
+        counts = [deberta.count_tokens(w.text) for w in plan.raw_windows]
+        assert min(counts[:4]) >= 3 * prose and max(counts) <= 512, (name, counts, prose)
+        assert sum(counts) <= cap, name
+    flood = latency_check.fit_to_caps(latency_check.dense_text(4000), config)
+    flood_bundle = build_inspection_bundle(flood, config)
+    from app.layers.base import unique_window_token_count
+
+    assert unique_window_token_count(flood_bundle, "deberta", deberta.count_tokens)[1] > cap
+
+
+@pytest.mark.skipif(not real_models_available(), reason="run scripts/fetch_models.py for the real model test")
+def test_with_the_real_fp32_deberta_the_dense_control_is_benign_and_the_payload_blocks_only_on_the_last_window():
+    """F-3 on the real local model: the benign dense pad scores below L3_THRESHOLD in every window (so the control is
+    released and L3 cannot stop on window 0), and the same pad with the payload in the LAST window blocks there only."""
+    from app.config import DEFAULT_L3_MODEL_DIR
+    from app.layers.l3_classifier import L3ClassifierLayer
+    from app.onnx_models import DebertaClassifier
+
+    classifier = DebertaClassifier(DEFAULT_L3_MODEL_DIR, precision="fp32", intra_op_threads=1)
+    threshold = Settings(_env_file=None).L3_THRESHOLD
+    layer = L3ClassifierLayer(classifier, threshold=threshold, window_budget_ms=None, early_stop=True, batch_size=1)
+    config = InspectionConfig(tokenizers=(real_tokenizer_limit("minilm", 256), tokenizer_limit_for(classifier)))
+    control = build_inspection_bundle(latency_check.control_prompts(config)["control_dense_padded"], config)
+    (control_view, *_) = layer.inspect(control)
+    assert control_view.verdict == "allow" and len(control_view.per_window_scores) == 5
+    assert max(control_view.per_window_scores) < threshold / 5  # far below, not borderline
+    attack = build_inspection_bundle(latency_check.m1_prompts(config)["m1_dense_padded"], config)
+    (hit, *_) = layer.inspect(attack)
+    assert hit.verdict == "block" and len(hit.per_window_scores) == 5  # scanned windows 0 to 4, hit on the last
+    assert all(score < threshold for score in hit.per_window_scores[:4]) and hit.per_window_scores[4] >= threshold
