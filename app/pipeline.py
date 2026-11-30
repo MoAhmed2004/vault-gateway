@@ -46,7 +46,14 @@ Production and `eval` (IP-3):
    screened by L1 and L3 before forwarding (Step 5D.2 H-2) and the document
    is dropped if either screening flags it. The kept documents then get
    TM-S2 hygiene and the `CONTEXT_DEFENSE_VARIANT` wrapping (TM-S3, TM-S5) on
-   the pool. The record carries every screening result (layer `L1` or `L3`,
+   the pool. Step 5E.3 N-1: before any L1 or L3 call, `l3_token_admission`
+   counts the unique DeBERTa window tokens of every screening pass (the
+   normalized bundle, and the neutralized bundle when TM-S2 changed the text);
+   a pass over `MAX_L3_TOTAL_TOKENS`, or one that takes the request's running
+   total of admitted passes over `MAX_CONTEXT_L3_TOTAL_TOKENS`, drops its
+   document by index as `token_cap` (a `token_cap` result on the document's
+   own view), never screened and never forwarded, under every `TIMEOUT_POLICY`
+   and in every gateway mode. The record carries every screening result (layer `L1` or `L3`,
    view `aegis_context[<i>].<view>`, and `aegis_context[<i>].neutralized.<view>`
    for the second screening) and one `context_sanitizer` summary result; a request without documents carries
    neither, so its record is unchanged.
@@ -583,7 +590,7 @@ class _ContextStageError(Exception):
 
     def __init__(self, stage: str, cause: BaseException) -> None:
         super().__init__(stage)
-        self.stage = stage  # `normalize`, `neutralize` or `bundle`
+        self.stage = stage  # `normalize`, `neutralize`, `bundle` or `admission`
         self.cause_name = type(cause).__name__
 
 
@@ -595,15 +602,21 @@ class _DocumentInputs:
     bundle: InspectionBundle | CapExceeded
     neutralized: str
     removed: int  # delimiter-family spans `neutralize_delimiters` replaced
+    admission: TokenAdmission | None = None  # Step 5E.3 N-1: the L3 token count of `bundle`, None when no L3 scan runs
 
 
-def _document_inputs(text: str, config: InspectionConfig) -> _DocumentInputs:
-    """TM-S2 normalization, the InspectionBundle of that text, then delimiter neutralization (one pool task).
+Admit = Callable[[InspectionBundle], "TokenAdmission | None"]
 
-    Each step is labelled, so a fault is logged as `normalize`, `bundle` or
-    `neutralize` and a bundle `ValueError` is never reported as a
-    normalization fault (Step 5D.2 nit 3). The bundle is built from the
+
+def _document_inputs(text: str, config: InspectionConfig, admit: Admit | None = None) -> _DocumentInputs:
+    """TM-S2 normalization, the InspectionBundle of that text, its token count, then neutralization (one pool task).
+
+    Each step is labelled, so a fault is logged as `normalize`, `bundle`,
+    `admission` or `neutralize` and a bundle `ValueError` is never reported as
+    a normalization fault (Step 5D.2 nit 3). The bundle is built from the
     normalized text (H-1); the neutralized text is screened separately (H-2).
+    `admit` is the Step 5E.3 N-1 `l3_token_admission` of the runtime; it runs
+    here so the tokenizer never blocks the event loop.
     """
     try:
         normalized = normalize_document(text)
@@ -616,10 +629,42 @@ def _document_inputs(text: str, config: InspectionConfig) -> _DocumentInputs:
     if isinstance(bundle, CapExceeded):  # dropped by index; there is nothing to neutralize
         return _DocumentInputs(normalized, bundle, normalized, 0)
     try:
+        admission = admit(bundle) if admit is not None else None
+    except Exception as exc:  # noqa: BLE001
+        raise _ContextStageError("admission", exc) from exc
+    try:
         neutralized, removed = neutralize_delimiters(normalized)
     except Exception as exc:  # noqa: BLE001
         raise _ContextStageError("neutralize", exc) from exc
-    return _DocumentInputs(normalized, bundle, neutralized, removed)
+    return _DocumentInputs(normalized, bundle, neutralized, removed, admission)
+
+
+def _neutralized_inputs(
+    text: str, config: InspectionConfig, admit: Admit | None
+) -> tuple[InspectionBundle | CapExceeded, TokenAdmission | None]:
+    """The Step 5D.2 H-2 bundle of the neutralized text and its Step 5E.3 token count (one pool task)."""
+    bundle = build_inspection_bundle(text, config)
+    if isinstance(bundle, CapExceeded) or admit is None:
+        return bundle, None
+    return bundle, admit(bundle)
+
+
+def _context_cap_reason(admission: TokenAdmission | None, consumed: int, limit: int) -> str | None:
+    """Why a document pass is refused before inference (Step 5E.3 N-1), or None when it is admitted.
+
+    `document`: the pass alone is over `MAX_L3_TOTAL_TOKENS`. `request`: its
+    tokens on top of the `consumed` tokens of the request's earlier admitted
+    passes are over `MAX_CONTEXT_L3_TOTAL_TOKENS`. Deterministic arithmetic on
+    the bundle's token count: no model runs and no clock decides, so no
+    `TIMEOUT_POLICY` can admit around it.
+    """
+    if admission is None:  # no L3 scan runs (L3 disabled), so there is no L3 work to bound
+        return None
+    if admission.over_cap:
+        return "document"
+    if consumed + admission.tokens > limit:
+        return "request"
+    return None
 
 
 async def _screen_document_bundle(
@@ -672,7 +717,15 @@ async def _run_context(
     delimiter family (the same text screened), wraps and datamarks it; the
     screened neutralized text goes with it, and `prepare()` fails closed when
     its own neutralization does not reproduce it exactly (Step 5D.2 nit 5,
-    closed at Step 5E). Every
+    closed at Step 5E). Step 5E.3 N-1: each pass is counted by
+    `l3_token_admission` before it is screened (see `_context_cap_reason`); an
+    over-cap pass drops its document as `token_cap`, and a neutralized pass
+    that is over a cap drops the document even though its normalized pass was
+    admitted, because the text that would be forwarded must be screened. The
+    tokens of every admitted pass are charged before its L1 and L3 calls
+    (an L1 flag that skips L3 still counts, so the bound is deterministic),
+    a refused pass charges nothing, and a neutralized pass identical to the
+    normalized one is never built, so it is never counted twice. Every
     load shed and fault on this path returns the `context_sanitizer` summary
     row (Step 5D.1 nit 2).
     """
@@ -691,10 +744,16 @@ async def _run_context(
         return _context_failure(flags, results, "internal_error", started, variant, "L1 is required for TM-S1")
     normalized_texts: list[str] = []
     neutralized_texts: list[str] = []
+    context_limit = runtime.settings.MAX_CONTEXT_L3_TOTAL_TOKENS
+    consumed = 0  # N-1: DeBERTa tokens of the admitted screening passes of this request so far
+
+    def admit(bundle: InspectionBundle) -> TokenAdmission | None:
+        return l3_token_admission(runtime, screening, bundle)
+
     for index, document in enumerate(documents):
         try:
             inputs = await _in_pool(
-                runtime.pool, lambda text=document.text: _document_inputs(text, runtime.inspection_config)
+                runtime.pool, lambda text=document.text: _document_inputs(text, runtime.inspection_config, admit)
             )
         except LoadShed:
             return _context_failure(flags, results, "load_shed", started, variant, f"load_shed before document {index}")
@@ -712,6 +771,18 @@ async def _run_context(
             logger.warning("TM-S1: aegis_context document %d dropped (%s)", index, inputs.bundle.blocked_by)
             flags.append(inputs.bundle.blocked_by)
             continue
+        reason = _context_cap_reason(inputs.admission, consumed, context_limit)
+        if reason is not None and inputs.admission is not None:  # N-1: refused before any L1 or L3 call, never forwarded
+            logger.warning(
+                "TM-S1: aegis_context document %d dropped (token_cap, %s): %d tokens over %d unique windows, "
+                "%d already admitted; refused before inference",
+                index, reason, inputs.admission.tokens, inputs.admission.windows, consumed,
+            )
+            results.append(inputs.admission.context_evidence(index, None, reason, consumed, context_limit))
+            flags.append(TOKEN_CAP_LAYER)
+            continue
+        if inputs.admission is not None:
+            consumed += inputs.admission.tokens
         flagged_by, fault = await _screen_document_bundle(runtime, screening, inputs.bundle, index, None, results)
         if fault is not None:
             status, note = fault
@@ -724,8 +795,8 @@ async def _run_context(
             continue
         if inputs.removed > 0:  # H-2: the text that will be forwarded is not the text that was screened
             try:
-                second = await _in_pool(
-                    runtime.pool, lambda text=inputs.neutralized: build_inspection_bundle(text, runtime.inspection_config)
+                second, second_admission = await _in_pool(
+                    runtime.pool, lambda text=inputs.neutralized: _neutralized_inputs(text, runtime.inspection_config, admit)
                 )
             except LoadShed:
                 return _context_failure(
@@ -740,6 +811,18 @@ async def _run_context(
                 logger.warning("TM-S1: aegis_context document %d dropped after neutralization (%s)", index, second.blocked_by)
                 flags.append(second.blocked_by)
                 continue
+            reason = _context_cap_reason(second_admission, consumed, context_limit)
+            if reason is not None and second_admission is not None:  # N-1: the forwarded text is never screened over the cap
+                logger.warning(
+                    "TM-S1: aegis_context document %d dropped after neutralization (token_cap, %s): %d tokens over "
+                    "%d unique windows, %d already admitted; refused before inference",
+                    index, reason, second_admission.tokens, second_admission.windows, consumed,
+                )
+                results.append(second_admission.context_evidence(index, NEUTRALIZED_STAGE, reason, consumed, context_limit))
+                flags.append(TOKEN_CAP_LAYER)
+                continue
+            if second_admission is not None:
+                consumed += second_admission.tokens
             flagged_by, fault = await _screen_document_bundle(
                 runtime, screening, second, index, NEUTRALIZED_STAGE, results
             )
@@ -864,6 +947,28 @@ class TokenAdmission:
         return LayerResult(
             layer=TOKEN_CAP_LAYER, view=TOKEN_CAP_VIEW, per_window_scores=(), overall_score=1.0,
             verdict="block", latency_ms=self.latency_ms, error_message=note,
+        )
+
+    def context_evidence(self, index: int, stage: str | None, reason: str, consumed: int, context_limit: int) -> LayerResult:
+        """The Step 5E.3 N-1 refusal evidence of one `aegis_context` pass: the same `token_cap` layer on the document's own view.
+
+        `reason` is `document` (the pass alone is over `MAX_L3_TOTAL_TOKENS`) or
+        `request` (over `MAX_CONTEXT_L3_TOTAL_TOKENS` with the `consumed`
+        tokens of the earlier admitted passes). Counts only, never content.
+        """
+        if reason == "document":
+            cap = f"above MAX_L3_TOTAL_TOKENS={self.limit} on its own"
+        else:
+            cap = f"on top of {consumed} admitted tokens above MAX_CONTEXT_L3_TOTAL_TOKENS={context_limit}"
+        where = f" ({stage} pass)" if stage else ""
+        note = (
+            f"aegis_context document {index}{where} token cap ({reason}): {self.tokens} DeBERTa tokens over "
+            f"{self.windows} unique windows {cap} (TM-R1, IP-7, TM-S1, LLM10); dropped before any L1 or L3 "
+            "inference, an input cap and not a timeout"
+        )
+        return LayerResult(
+            layer=TOKEN_CAP_LAYER, view=document_view(index, TOKEN_CAP_VIEW, stage), per_window_scores=(),
+            overall_score=1.0, verdict="block", latency_ms=self.latency_ms, error_message=note,
         )
 
 

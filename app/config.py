@@ -38,6 +38,11 @@ and `L3_BUDGET_MS` are refused when set.
 Step 5E.2 (Tradeoff 1 option (b), TM-R1, IP-7, LLM10): `MAX_L3_TOTAL_TOKENS`
 (default 6144, a positive integer) is the pre-inference admission cap on the
 DeBERTa tokens of the prompt's unique L3 windows; see `app/pipeline.run_chat`.
+
+Step 5E.3 (N-1, TM-S1, LLM10): the same admission runs on every `aegis_context`
+document screening pass (`l3_token_admission` against `MAX_L3_TOTAL_TOKENS`),
+and `MAX_CONTEXT_L3_TOTAL_TOKENS` (default 6144, a positive integer) caps the
+total of one request's admitted document passes; see `app/pipeline._run_context`.
 """
 
 from __future__ import annotations
@@ -264,6 +269,15 @@ class Settings(BaseSettings):
     # worst-case L3 hold per request 6,144 tokens x 5.313 ms p99 = 32.6 s, against 102.72 s of budget ceiling (AGENTS.md
     # Rule 8). The L3 layer must be enabled for it to apply.
     MAX_L3_TOTAL_TOKENS: PositiveInt = 6144
+    # Per-request `aegis_context` token admission cap [Project Decision, extends TM-R1, IP-7, TM-S1; LLM10; Step 5E.3
+    # N-1]: the most DeBERTa tokens (the same unique-window count as MAX_L3_TOTAL_TOKENS) that every admitted document
+    # screening pass of one request may add up to. Each pass (the normalized text, and the Step 5D.2 neutralized text
+    # when it differs) is counted before any L1 or L3 call; a pass over MAX_L3_TOTAL_TOKENS alone, or one that would
+    # push the request total over this cap, drops its document by index as `token_cap` (never screened, never
+    # forwarded, under every TIMEOUT_POLICY and in every mode). 6144 admits four full 1,500 character QA documents with
+    # both passes counted (3,973 tokens measured, 1.55 times headroom); worst-case context L3 hold per request
+    # 6,144 tokens x 5.313 ms p99 = 32.6 s with ONNX_BATCH_SIZE=1 (AGENTS.md Rule 8). Applies only while L3 is enabled.
+    MAX_CONTEXT_L3_TOTAL_TOKENS: PositiveInt = 6144
 
     # Time budgets (TM-R2, defaults) and P-degrade tightening (TM-R3). Step 5E.1 per-window model (Step 5E audit
     # Open Decisions A and B, findings M-1 and M-2): L1 and L4 are per call; an L2 or L3 call gets
