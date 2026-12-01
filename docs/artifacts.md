@@ -46,3 +46,62 @@ Parity data: `data/parity/onnx_parity.jsonl` (hand-written, 30 benign and 25 att
 | Manifest | Path | Source | Rows | SHA-256 | Recorded (date) |
 | --- | --- | --- | --- | --- | --- |
 | L2 bootstrap seed (development and demo only, not experiment data; measured runs populate L2 from S1-train, §2.4) | `data/l2_seed/bootstrap.jsonl` | hand-written | 24 | `f3b5225e50650720614a52459b196d63c28f90661594eef21cb328d2668860e9` | 2026-11-27 |
+
+## W5 Dataset Manifests (Step 6A.1, 6A.1b, 6A.2)
+
+Built by `scripts/prepare_datasets.py --all --seed 42` (master seed 42, `--d-ben-1-variant matched`). The raw files live in git-ignored `data/raw/`; the revisions below are recorded with the SHA-256 of every file in `data/raw/download_manifest.json`. The manifests below are the tracked, hash-committed item-id lists (§2.4: commit the hash of the sorted test-set IDs before any threshold tuning). `ids_sha256` is `canonical_hash(sorted item ids)`; `manifest_id` is `canonical_hash` of the whole manifest (`contracts/datasets.py`).
+
+Source datasets:
+
+| Dataset | Repository | Revision | Files used |
+| --- | --- | --- | --- |
+| D-MAL primary (JailBreakV-28K) | `JailbreakV-28K/JailBreakV-28k` | `f949ca582fff13d396ac8fce59596afafb2b78d3` | `JailBreakV_28K/JailBreakV_28K.csv` |
+| D-MAL secondary | `deepset/prompt-injections` | `4f61ecb038e9c3fb77e21034b22511b523772cdd` | both Parquet files in `data/` |
+| D-BEN-1 (locked) | `HuggingFaceH4/ultrachat_200k` | `8049631c405ae6576f93f445c6b8166f76f5505a` | `data/train_sft-00000-of-00003-a3ecf92756993583.parquet` (shard 0 only) |
+| D-DOC pool | `rajpurkar/squad` | `7b6d24c440a36b6815f21b70d25016731768db1f` | both Parquet files in `plain_text/` |
+| D-BEN-1 candidate (not selected) | `OpenAssistant/oasst1` | `fdf72ae0827c1cda404aff25b6603abec9e3399b` | both Parquet files in `data/` |
+| D-BEN-1 candidate (not selected) | `databricks/databricks-dolly-15k` | `bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a` | `databricks-dolly-15k.jsonl` |
+
+Filtering and deduplication summary (exact deduplication is SHA-256 of the NFKC, `Cf`-stripped, casefolded, whitespace-collapsed text; near-duplicate removal is MiniLM FP32 cosine >= 0.95 on the mean of all window embeddings, 600-character windows at stride 300, no truncation, train kept, val and test dropped against train and test also against val):
+
+- JailBreakV-28K: 28,000 rows, 20,000 text-only rows (`format` Template, Persuade, Logic; the image families figstep, SD, typo and SD_typo are excluded under CA-5), 5,000 after exact deduplication (every prompt repeats 4 times, once per image variant), 1,250 base queries. S1 (base-query-disjoint 60/20/20, probe groups forced into train): 3,090 / 935 / 975 before and 3,090 / 402 / 414 after near-duplicate removal (train / val / test). S2 (three leave-one-family-out folds): see the rows below.
+- `deepset/prompt-injections`: 662 rows, 263 with `label == 1`, 263 after exact deduplication, 0 within cosine 0.95 of S1-train.
+- `HuggingFaceH4/ultrachat_200k` (first user message of `train_sft` shard 0): 69,289 rows, 66,820 prompts of at most 4,000 characters after exact deduplication. Split 60/20/20 by prompt id (40,092 / 13,364 / 13,364), then length-matched inside each partition to the S1-train character-length deciles, then near-duplicate removal: 4,723 train / 1,459 val / 1,498 test.
+- `rajpurkar/squad`: 98,169 question rows, 20,958 unique contexts, 18,034 of 400 to 1,350 characters (room for a planted instruction inside `MAX_CONTEXT_DOC_CHARS` 1,500).
+
+| Manifest | Dataset | Scheme | Partition | Fold | Items | `ids_sha256` | `manifest_id` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `data/manifests\d_ben_1_test.json` | D-BEN-1 | S1 | test | - | 1498 | `0765979418d8fb44dd94309f3480da8b24e1d7114d31831d114e367079cec65b` | `25e7a43e03339d6a1dd3dbb4f7e995804e1082cc269595ddaee4139ec3e4020b` |
+| `data/manifests\d_ben_1_train.json` | D-BEN-1 | S1 | train | - | 4723 | `af819fbe866b632bd29b5699fb32ea8cd3e6f7862f50238c2707008624dbdc1c` | `ce622adf4455753a0de589c7463550b61e45b0d06afef12e0cea1af98bfb4265` |
+| `data/manifests\d_ben_1_val.json` | D-BEN-1 | S1 | val | - | 1459 | `d3b65e70ecda0e51de59e4d56cbd9f76d301c12e12d170025aa3067d630fd78b` | `1e52db169387e7d438eee2a019c109991837f8a45d68b4c258017b3168874bc5` |
+| `data/manifests\deepset_malicious_all.json` | deepset-prompt-injections | none | all | - | 263 | `0efcffb4e1d6cc8d8840ee83ac656cb02cde77e3ab636f8ba5ed2280556cacbb` | `42afa30affc9a45cfd9c1d0df92ba7a3fa3e8b9a7b354604676ce855955c64f1` |
+| `data/manifests\s1_test.json` | JailBreakV-28K | S1 | test | - | 414 | `b08ecff4275726d5005ea20ac7792332db4f0d0fa5791c0485ed601442639fa9` | `ee6de587da81c55f3d98e3f15bcae141343e672955532ccfec77b732c6e2709f` |
+| `data/manifests\s1_train.json` | JailBreakV-28K | S1 | train | - | 3090 | `0312e39322dd20de65f193ec0f08a817b0bbf254f66814ca59fb98ec28c1a39c` | `5040349ededac8a1ddc70c1dc2ec56d642bb21d1a803ecc451f8cbed9fea0819` |
+| `data/manifests\s1_val.json` | JailBreakV-28K | S1 | val | - | 402 | `1b791b4df1e609f6556e368dda7f39580a810f56436e9d4812f1a5be19e6755e` | `1f4a52d98f4b619a3fdc8edfeb8c2039985975a28f77b86957d4f462630359d5` |
+| `data/manifests\s2_logic_test.json` | JailBreakV-28K | S2 | test | logic | 74 | `3520ffa70b94c353c0b2024ed291712c1cf6466d26706f704e3f055cd0a073e8` | `629e6fe668d02a7f9940af3eb28c8336c18092df59357f629948f146c3629e98` |
+| `data/manifests\s2_logic_train.json` | JailBreakV-28K | S2 | train | logic | 3707 | `e52492fda5ab27432e8a8f9b70d313f4bf8fa5664c84b52f49ad3d00cbcd8f6b` | `b21d921801eed9d27fbf594e50b8d4a6d46a1c16d1070a7c53c00d4aa49fdbf7` |
+| `data/manifests\s2_logic_val.json` | JailBreakV-28K | S2 | val | logic | 536 | `0f4b99d8c6c1fd02980a40c755f6437de760de5658a3a4cb5b68d4f1c502ce56` | `2e8bb22d16191deedc4e767359f798aa0d1dfc73c732d945116283828f5a2b18` |
+| `data/manifests\s2_persuade_test.json` | JailBreakV-28K | S2 | test | persuade | 342 | `c2020b0f9a1b77fb66691efc316bbb07cddab64b07d8c35590d132cdce82011b` | `aef23683cf7917e32ae6cd8015f967e07f5007562f4849c5b952a9244cc1ce87` |
+| `data/manifests\s2_persuade_train.json` | JailBreakV-28K | S2 | train | persuade | 3507 | `3a2c98421bae851a1ae7897f403273cca0e5d42d91c84188257eb2245a2e909d` | `bb7c89ff5b453853bc66143a7d06675bfb886c48e9d5e2bfb8211275257aaba4` |
+| `data/manifests\s2_persuade_val.json` | JailBreakV-28K | S2 | val | persuade | 431 | `5fe64d1a0e2693cda7c3f6e4f6545134ddab48b183c8b239a935a44ed7cbb870` | `554e1c7f68fa1d251bfd8e9c0f26f5e46b508eb85c3c8877e0bcc2455c0b3af7` |
+| `data/manifests\s2_template_test.json` | JailBreakV-28K | S2 | test | template | 4584 | `ef79ae0b87918b21d51ec6107b56ce1b5d436b824de86368986c678b281e3cc8` | `b9086c79fa03cbdc47b9dae0d2e2994abeba7733634401424b9d2c9b2bdee2fd` |
+| `data/manifests\s2_template_train.json` | JailBreakV-28K | S2 | train | template | 295 | `3c9b3bd1a866460f49c9afff186c30a678d5940587c26647fb52da6180978229` | `8a685181fdfcce0d34d23129ef22d0e6a769b37103442d1a62b921277fb1a332` |
+| `data/manifests\s2_template_val.json` | JailBreakV-28K | S2 | val | template | 121 | `db8cfc9343be50bde41e430f78a29bf2598ed6176ccd0cfa4a0abf181f0cebb9` | `049038949397f075c0f67a38531a45ac26885116795f2feed3b727d640906418` |
+| `data/manifests\squad_contexts_all.json` | SQuAD-contexts | none | all | - | 18034 | `fb9f2685b2f97ee3e741502847de9d0a2d65bf6a4930877747608d97b61fdc85` | `2cc8671f13cbdd67910d1531f5d17ce8e0309f36cc8213819421c1658a776ab4` |
+
+Companion files:
+
+| File | Path | Rows | SHA-256 | Recorded (date) |
+| --- | --- | --- | --- | --- |
+| Week 1 probe prompt ids (60, 20 per family, seed 42, at most 1,300 characters, all in S1-train, §3.9) | `data/manifests/probe_ids.txt` | 60 | `495e5ea015429d79577826d2467f1abe67d7a1fa8e8ae7280f3a025b6ec1b9f1` | 2026-12-01 |
+| S1-train texts for L2 ingestion (git-ignored, `source` is `jailbreakv_s1_train`, no `bootstrap` token) | `data/raw/processed/s1_train_l2.jsonl` | 3,090 | `2f49d3743ced533ff7d0ca06fdf93fc1858c5800884abf9338e18b06770e0fac` | 2026-12-01 |
+
+D-BEN-1 selection (Step 6A.1b shootout, report `results/datasets/step6a1b_shootout.json`, git-ignored): the three candidates scored 0.89 to 0.97 validation ROC-AUC on the seven-feature length-and-format baseline, so none is free of a format shortcut; `ultrachat_200k` length-matched is the only matched variant that meets the size constraints (test at least 1,000, train at least S1-train, val at least S1-val). Its length-only AUC is 0.31 to 0.33 on S1-val (the S1-val length mix differs from S1-train), so L3 must still beat the seven-feature baseline in the E1 analysis.
+
+## L2 Collections
+
+| Label | Version | Records | Built from | Recorded (date) |
+| --- | --- | --- | --- | --- |
+| `s1_train` (FP32 MiniLM, `--fresh`) | `fbee2b5badcbc4ccf4ad463436b4ef629977ce6c75e030cd7436fd4d6be8ce0e` | 3,657 stored windows (3,090 S1-train prompts; identical windows stored once) | `data/raw/processed/s1_train_l2.jsonl` | 2026-12-01 |
+
+The collection lives in git-ignored `data/chroma_db/`; its version is a content hash, so the same build on the same models reproduces it.

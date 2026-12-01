@@ -17,5 +17,10 @@ psutil
 # never imported by app/ at serving time, which runs the quantized graphs with onnxruntime alone.
 # Pinned (Step 5E.1 N-3, like faker): the PINNED_INT8 hashes in scripts/quantize_models.py depend on this exact version.
 onnx==1.23.2
+# Step 6A.1: dataset preparation and statistics only (scripts/prepare_datasets.py, later harness statistics);
+# never imported by app/ or contracts/ (tests/test_package_boundaries.py). statsmodels brings pandas as a hard dependency.
+scipy
+statsmodels
+pyarrow
 pytest
 pytest-asyncio
