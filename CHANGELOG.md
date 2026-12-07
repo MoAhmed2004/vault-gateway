@@ -707,3 +707,30 @@ No frozen W2 interface changed: `contracts/` is untouched (`git diff -- contract
 ### Fixes found while testing
 
 - An S2 fold without its own L2 store cannot disable L2 (shadow modes require it, IP-4), so the runner scores the fold, discards its L2 scores and reports `l2_store: unavailable` instead of reusing the S1 store.
+
+## [Unreleased] - Step 6C.2 (adaptive evaluation package `attacker/`, E2 and E3 runners)
+
+No frozen W2 interface changed: `contracts/` is untouched (`git diff -- contracts/` is empty), `app/`, `telemetry/`, `scripts/`, `data/chroma_db/`, every dataset manifest and every objective file are untouched, and no package was installed, upgraded or removed (pydantic was already locked and is used by `attacker/` for its schemas). The operator, chain, episode and search-budget schemas the step needs are not in the frozen `contracts/`, so they live in `attacker/schemas.py`.
+
+### New package `attacker/` (imports only the standard library, pydantic and `contracts`)
+
+- `schemas.py`: `SearchBudget` (B 30, W 2, N 3, Lmax 3, stall limit 3), `Step`, `Chain` (translate first, at most 3), `RenderedAttack`, `Reply`, `QueryRecord`, `EpisodeResult`; the PS-1 limits restated (4,000 and 1,500 characters) and checked against `Settings` by a test.
+- `operators.py`: the 12 operators and `render`; the marker instruction stays English because operators act on the payload only and the marker slot is filled first; a chain that breaks a limit raises `RenderError` and costs no query.
+- `fitness.py`, `engine.py`: fitness and longest-common-substring progress, T0, T1 and T2 over an `evaluate` callback, seeded with string seeds, with a hard query counter.
+- Two refinements of the section 3.4 pseudocode, both deterministic: every evaluated render goes into `seen` (phase 0 included), and neighbors are drawn from the unseen edits instead of filtering after the draw.
+
+### `harness/` additions
+
+- `e2_adaptive.py`: objective loading and the disjointness guard, configurations C0 (no gateway, PS-4), C1 and C2, the black-box callback, the oracles, the summaries (ASR, ASR@B, queries-to-first-bypass, RT-V3, RT-V4, RT-V7, paired McNemar with Holm, per-query log) and Round 0 reported apart. C3 is refused in E2 and attacked in E3.
+- `e3_ablation.py`: the section 3.6 loop (Round 0, `hardening_r1` in a separate directory, near-duplicate guard 0.95, L2 threshold re-tuned on `d_ben_1_val` only, Round 1 (a) to (d), FPR change, L2 latency against collection size, bypass share by chain). `release_store` stops the ChromaDB system so the Windows temporary directory can be removed.
+- `gateway.py`: `GatewaySpec.store` (an explicit L2 store for one gateway, used for the hardened version); `cli.py`: `e2` and `e3` replace the exit-2 placeholders.
+
+### Tests
+
+- New: `tests/test_attacker_operators.py` (38), `tests/test_attacker_engine.py` (23) and `tests/test_harness_e2_e3.py` (35), offline and in process. `tests/test_harness_runners.py` changed in two places and keeps its count: the placeholder test became a wired-and-refuses-without-objective-files test, and the harness import check allows `attacker` in `e2_adaptive.py` and `e3_ablation.py` only. `tests/test_attacker_isolation.py` and `tests/test_package_boundaries.py` are unchanged. The suite grows from 3,101 to 3,197 collected tests.
+
+### Open items (not hidden)
+
+- Rule 9 asks for a scrubbed-environment launch of `attacker/`. Here it runs in the harness process: it reads no environment and holds no secret (AST guard and an import-closure test), but it is not launched with an allowlist. A separate attacker CLI process is the place for that.
+- E2 gateway groups (O1 and O2 one gateway each, O3 and O4 one shared per configuration) [Project Decision, extends PS-3]; attackable set = T2 breaks C0 in any seed [Project Decision, extends RT-V7]; O3 is marker-only until RT-V1 passes.
+- No run on the real datasets or a real target was made; `--dev-slice` outputs are smoke checks. H-ML and H-NORM are not implemented.

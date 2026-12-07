@@ -210,6 +210,7 @@ class GatewaySpec:
     overrides: Mapping[str, Any] = field(default_factory=dict)
     label: str = "gateway"
     fold: str | None = None  # the S2 held-out family (selects that fold's L2 store)
+    store: Any | None = field(default=None, compare=False, repr=False)  # an explicit L2 store (the E3 hardened version)
 
 
 @dataclass
@@ -301,7 +302,9 @@ class DefaultOpener:
     async def _open(self, spec: GatewaySpec) -> AsyncIterator[GatewayHandle]:
         settings = self.build_settings(spec)
         flags = assert_measured_flags(settings)
-        store = self.store_for_fold(spec.fold) if spec.fold and self.store_for_fold else self.store
+        store = spec.store
+        if store is None:
+            store = self.store_for_fold(spec.fold) if spec.fold and self.store_for_fold else self.store
         pointer = enforce_no_dev_seed(settings, store)
         sink = CollectingSink(SQLiteTelemetrySink(settings.LOG_DB_PATH, unbounded=True))
         calls_target = spec.mode != "shadow_ingress_only"

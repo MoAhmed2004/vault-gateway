@@ -714,10 +714,11 @@ def run_cli(world, tmp_path, argv, **kwargs):
     return code, lines, out_dir
 
 
-def test_cli_e2_and_e3_fail_cleanly_until_step_6c2(world, tmp_path):
+def test_cli_e2_and_e3_are_wired_since_step_6c2_and_refuse_cleanly_without_objective_files(world, tmp_path):
+    # Step 6C.2 replaced the exit-2 placeholders; the miniature repository here has no objective files.
     for name in ("e2", "e3"):
-        code, lines, out_dir = run_cli(world, tmp_path, [name])
-        assert code == 2 and "6C.2" in lines[0] and not out_dir.exists()
+        code, lines, out_dir = run_cli(world, tmp_path, [name, "--dev-slice"])
+        assert code == 2 and lines[0].startswith("refused:") and "6C.2" not in lines[0] and not out_dir.exists()
 
 
 def test_cli_rejects_unknown_subcommands_and_bad_flags():
@@ -799,8 +800,10 @@ def test_harness_imports_only_contracts_app_and_telemetry():
     import ast
 
     allowed = {"contracts", "app", "telemetry", "harness"}
+    attacker_runners = {"e2_adaptive.py", "e3_ablation.py"}  # Step 6C.2: only the E2 and E3 runners drive the attacker
     project = {"app", "telemetry", "attacker", "harness", "contracts", "scripts", "tests"}
     for path in sorted((REPO_ROOT / "harness").glob("*.py")):
+        allowed_here = allowed | ({"attacker"} if path.name in attacker_runners else set())
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             names = []
@@ -809,7 +812,7 @@ def test_harness_imports_only_contracts_app_and_telemetry():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 names = [node.module.split(".")[0]]
             for name in names:
-                assert name not in project or name in allowed, f"{path.name} imports {name}"
+                assert name not in project or name in allowed_here, f"{path.name} imports {name}"
 
 
 def test_no_attacker_module_imports_harness():

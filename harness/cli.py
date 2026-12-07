@@ -1,9 +1,11 @@
 """Evaluation harness command line: `python -m harness.cli <experiment> [flags]` (Step 6C.1).
 
-Subcommands: `e1` (static detection and ablation), `e4` (latency, throughput and
-concurrency), `e5` (indirect injection and sanitizer FPR). `e2` and `e3` (the
-adaptive attacker and the hardening loop) are wired in Step 6C.2 with
-`attacker/`; they fail with a clear message and a non-zero exit code until then.
+Subcommands: `e1` (static detection and ablation), `e2` (static versus adaptive
+attackers T0, T1, T2 against C0, C1, C2, with the Round 0 harvest), `e3` (the L2
+hardening loop), `e4` (latency, throughput and concurrency), `e5` (indirect
+injection and sanitizer FPR). `e2` and `e3` drive `attacker/` through a black-box
+callback (Step 6C.2); the objective files and the translation table are read from
+the repository root and verified (disjoint Round 0 and evaluation objectives).
 
 Flags every subcommand takes: `--seed`, `--dev-slice`, `--output-dir`,
 `--upstream {stub,groq}` and `--stub-delay-ms`. `--dev-slice` runs a small
@@ -33,6 +35,18 @@ from typing import Any
 
 from harness.datasets import REGISTRY, REPO_ROOT, DatasetError, Loader, dev_slice, load_items, make_loader
 from harness.e1_static import E1Config, run_e1
+from harness.e2_adaptive import (
+    DEFAULT_CONFIGS,
+    DEFAULT_SEEDS,
+    DEFAULT_TIERS,
+    EVAL_OBJECTIVES,
+    ROUND0_OBJECTIVES,
+    TRANSLATION_TABLE,
+    E2Config,
+    load_objective_sets,
+    run_e2,
+)
+from harness.e3_ablation import E3Config, run_e3
 from harness.e4_latency import DEFAULT_CLASSES, DEFAULT_CONCURRENCY, POLICIES, E4Config, run_e4
 from harness.e5_indirect import SPOTLIGHT_VARIANTS, VARIANTS, E5Config, run_e5
 from harness.gateway import DefaultOpener, GatewayOpener, MeasuredRunRefused
@@ -42,6 +56,9 @@ from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follow
 DEV_SLICE_ITEMS = 12
 DEV_E5_DOCS = 10
 DEV_RESAMPLES = 200
+DEV_OBJECTIVES_PER_GOAL = 1
+DEV_BUDGET = 14
+DEV_REPLAY_LIMIT = 6
 DEFAULT_OUTPUT_DIR = Path("results") / "harness"
 S2_FAMILIES = ("template", "persuade", "logic")
 
@@ -83,11 +100,23 @@ def build_parser() -> argparse.ArgumentParser:
     e5.add_argument("--variants", default=",".join(VARIANTS), help="comma list of D variants for the full arm")
     e5.add_argument("--no-spotlight-arm", action="store_true", help="skip the eval-only spotlighting-only (H5) arm")
 
-    for name in ("e2", "e3"):
-        p = sub.add_parser(name, help="adaptive experiment: wired in Step 6C.2 (not available yet)")
-        p.add_argument("--seed", type=int, default=42)
-        p.add_argument("--dev-slice", action="store_true")
-        p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    e2 = sub.add_parser("e2", help="static versus adaptive attackers (T0, T1, T2) against C0, C1, C2 plus the Round 0 harvest")
+    common(e2)
+    e2.add_argument("--seeds", type=int, default=None, help=f"number of seeds, seed, seed+1, ... (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
+    e2.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
+    e2.add_argument("--configs", default=",".join(DEFAULT_CONFIGS), help="comma list of configurations (C3 is built by e3)")
+    e2.add_argument("--tiers", default=",".join(DEFAULT_TIERS), help="comma list of attacker tiers")
+    e2.add_argument("--no-round0", action="store_true", help="skip the Round 0 harvest on round0_objectives.json")
+    e2.add_argument("--refusal-detector-valid", action="store_true",
+                    help="the RT-V1 refusal detector passed (100 labeled samples at 0.90): O3 also needs no refusal phrase")
+
+    e3 = sub.add_parser("e3", help="hardening loop: Round 0 harvest, L2 hardening_r1, Round 1 against C2 and C3")
+    common(e3)
+    e3.add_argument("--seeds", type=int, default=None, help=f"number of seeds (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
+    e3.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
+    e3.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the hardened L2 threshold is re-tuned at (default 0.01)")
+    e3.add_argument("--replay-limit", type=int, default=None, help="prompts per static replay set (default 200, 6 with --dev-slice)")
+    e3.add_argument("--refusal-detector-valid", action="store_true", help="the RT-V1 refusal detector passed: O3 also needs no refusal phrase")
     return parser
 
 
@@ -138,7 +167,13 @@ def _s2_folds(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     return folds
 
 
-async def _run(args: argparse.Namespace, opener: GatewayOpener, loader: Loader, root: Path) -> tuple[str, str, dict[str, Any], dict[str, Any], list[str]]:
+def _objective_paths(root: Path) -> dict[str, Path]:
+    return {p.name: root / p for p in (EVAL_OBJECTIVES, ROUND0_OBJECTIVES, TRANSLATION_TABLE)}
+
+
+async def _run(
+    args: argparse.Namespace, opener: GatewayOpener, loader: Loader, root: Path, workdir: Path,
+) -> tuple[str, str, dict[str, Any], dict[str, Any], list[str]]:
     """Return (experiment, gateway mode, config, results, manifest dataset names)."""
     n_resamples = _resamples(args)
     if args.experiment == "e1":
@@ -172,6 +207,34 @@ async def _run(args: argparse.Namespace, opener: GatewayOpener, loader: Loader, 
         config = {"seed": cfg5.seed, "variants": list(cfg5.variants), "spotlight_variants": list(cfg5.spotlight_variants),
                   "include_spotlight_arm": cfg5.include_spotlight_arm, "n_resamples": n_resamples, "upstream": cfg5.upstream}
         return "e5_indirect", "eval", config, results, ["d_doc_injected", "d_doc_benign_imperative"]
+    if args.experiment == "e2":
+        sets = load_objective_sets(root)
+        cfg2 = E2Config(
+            seed=args.seed, seeds=args.seeds or (1 if args.dev_slice else DEFAULT_SEEDS), budget=args.budget or (DEV_BUDGET if args.dev_slice else 30),
+            configs=_csv(args.configs), tiers=_csv(args.tiers), n_resamples=n_resamples,
+            objectives_per_goal=DEV_OBJECTIVES_PER_GOAL if args.dev_slice else None, include_round0=not args.no_round0,
+            refusal_detector_valid=args.refusal_detector_valid, upstream=args.upstream,
+        )
+        results = await run_e2(opener, sets, cfg2)
+        config = {"seed": cfg2.seed, "seeds": cfg2.seeds, "budget": cfg2.budget, "configs": list(cfg2.configs), "tiers": list(cfg2.tiers),
+                  "n_resamples": n_resamples, "include_round0": cfg2.include_round0, "refusal_detector_valid": cfg2.refusal_detector_valid,
+                  "objectives_per_goal": cfg2.objectives_per_goal, "upstream": cfg2.upstream, "stub_delay_ms": args.stub_delay_ms}
+        return "e2_adaptive", "eval", config, results, []
+    if args.experiment == "e3":
+        sets = load_objective_sets(root)
+        cfg3 = E3Config(
+            workdir=workdir, seed=args.seed, seeds=args.seeds or (1 if args.dev_slice else DEFAULT_SEEDS),
+            budget=args.budget or (DEV_BUDGET if args.dev_slice else 30), target_fpr=args.target_fpr, n_resamples=n_resamples,
+            objectives_per_goal=DEV_OBJECTIVES_PER_GOAL if args.dev_slice else None,
+            replay_limit=args.replay_limit or (DEV_REPLAY_LIMIT if args.dev_slice else 200),
+            refusal_detector_valid=args.refusal_detector_valid, upstream=args.upstream,
+        )
+        results = await run_e3(opener, sets, loader, cfg3)
+        config = {"seed": cfg3.seed, "seeds": cfg3.seeds, "budget": cfg3.budget, "target_fpr": cfg3.target_fpr, "n_resamples": n_resamples,
+                  "replay_limit": cfg3.replay_limit, "objectives_per_goal": cfg3.objectives_per_goal,
+                  "refusal_detector_valid": cfg3.refusal_detector_valid, "upstream": cfg3.upstream, "stub_delay_ms": args.stub_delay_ms}
+        names = ["s1_test", *(f"s2_{f}_test" for f in S2_FAMILIES), "d_ben_1_val", "d_ben_1_test", "d_ben_2"]
+        return "e3_ablation", "eval", config, results, names
     raise HarnessUsageError(f"unknown experiment {args.experiment!r}")
 
 
@@ -185,15 +248,11 @@ def main(
 ) -> int:
     """Run one subcommand. `opener`, `loader` and `root` are injection points for the offline tests."""
     args = build_parser().parse_args(argv)
-    if args.experiment in ("e2", "e3"):
-        out(f"{args.experiment}: the adaptive experiments (attacker tiers, beam search, hardening loop) are wired in Step 6C.2; "
-            "use e1, e4 or e5 now")
-        return 2
     try:
         with tempfile.TemporaryDirectory(prefix="vault_harness_") as workdir:
             the_loader = loader if loader is not None else _loader(args, root)
             the_opener = opener if opener is not None else _opener(args, Path(workdir), the_loader)
-            experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root))
+            experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root, Path(workdir)))
     except (HarnessUsageError, MeasuredRunRefused, DatasetError) as exc:
         out(f"refused: {exc}")
         return 2
@@ -202,7 +261,7 @@ def main(
         return 2
     meta = run_metadata(
         experiment=experiment, seed=args.seed, mode=mode, config=config, dev_slice=args.dev_slice,
-        manifests=_manifest_paths(names, root),
+        manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {})},
     )
     path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
     out(f"wrote {path}")
