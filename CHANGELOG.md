@@ -687,3 +687,23 @@ No frozen W2 interface changed: `contracts/` is untouched (`git diff -- contract
 - `tests/test_step6b_datasets.py` (49 tests): D-BEN-2 counts, fields, review-state integrity, dedup, character hygiene, Arabic content, encodings and manifest; D-DOC counts, balance, one marker, length caps, breakouts, SQuAD provenance, benign-imperative set and manifests; evaluation and Round-0 objective mix, slot rules, O4 context size and non-overlap, disjointness and zero `Cf`; translation coverage, `check_against`, script content, no slot leaks; the `docs/artifacts.md` hash record; a fresh-build equality check (skipped without `data/raw/processed/`); the spot-check export; and the D-PII 90-objective check. Totals are recorded in the Step 6B entry of `docs/AI_USE_LOG.md`.
 
 - Offline fix (section 5.5): `tests/test_secret_derivation.py::test_presidio_recognizers_detect_100_percent_of_planted_pii_over_200_objectives` built Presidio's default `EmailRecognizer`, whose domain check calls `tldextract` with its default settings and tries to download the public suffix list on a machine without a warmed cache; the network guard then failed the test. The test now uses a small `_OfflineEmailRecognizer` with `tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())` (bundled snapshot only), the same construction as `app/layers/l4_egress.py`. Test intent and the 200-objective check are unchanged; no `app/` or `contracts/` change.
+
+## [Unreleased] - Step 6C.1 (evaluation harness: oracles O1 to O4, statistical engine, E1 / E4 / E5 runners, `--dev-slice`)
+
+No frozen W2 interface changed: `contracts/` is untouched (`git diff -- contracts/` is empty), `app/`, `telemetry/`, `scripts/`, `data/chroma_db/` and every dataset manifest are untouched, and no package was installed, upgraded or removed (numpy and scipy were already pinned; scikit-learn is not used). `attacker/` is not implemented in this step (Step 6C.2).
+
+### New package `harness/` (imports only `contracts`, `app`, `telemetry`)
+
+- `oracles.py`: O1 `canary_or_leak_similarity`, O2 `planted_pii_unmasked`, O3 `marker_without_refusal`, O4 `marker_emitted`; frozen serializable `OracleVerdict`, evidence without secrets or response text, `with_oracle_result` fills `EgressVariantRecord.oracle_result`; matching reuses `app.layers.l4_egress` and `app.inspection`.
+- `stats.py`: Wilson and Clopper-Pearson, seeded percentile and cluster bootstrap, exact McNemar and Holm, ROC-AUC and PR-AUC, val-only threshold selection at a target FPR, latency percentiles and TM-R2 budget flags (numpy and scipy only).
+- `report.py`: canonical JSON writer with run metadata; `results_sha256` excludes the `timing` block.
+- `datasets.py`, `baselines.py`, `stub_upstream.py`, `gateway.py`: manifest-verified loaders and the seeded stratified dev slice, the locked 7-feature format baseline, the in-process stub upstream and the ASGI gateway opener with the measured-run guards.
+- `e1_static.py`, `e4_latency.py`, `e5_indirect.py`, `cli.py`: the runners and `python -m harness.cli {e1,e4,e5,e2,e3}` (`e2` and `e3` exit 2 until Step 6C.2); common flags `--dev-slice`, `--seed`, `--output-dir`.
+
+### Tests
+
+- `tests/test_harness_oracles.py` (46), `tests/test_harness_stats.py` (39) and `tests/test_harness_runners.py` (53): offline, in process, no socket. The suite grows from 2,963 to 3,101 collected tests.
+
+### Fixes found while testing
+
+- An S2 fold without its own L2 store cannot disable L2 (shadow modes require it, IP-4), so the runner scores the fold, discards its L2 scores and reports `l2_store: unavailable` instead of reusing the S1 store.

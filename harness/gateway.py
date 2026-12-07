@@ -1,0 +1,327 @@
+"""In-process gateway for the runners: ASGI transport, collecting telemetry sink, measured-run guards.
+
+The harness drives the real application factory (`app.main.create_app`) through
+`httpx.ASGITransport` inside the app lifespan, so a measured request takes the
+same path as a production one (body cap, schema, pipeline, logging) with zero
+sockets (spec section 5.5). Tests inject deterministic components (the
+embedder, the classifier, a store, a stub upstream); the real CLI leaves them
+unset and the app loads MiniLM, DeBERTa and the L2 store.
+
+Measured-run rules enforced here (AGENTS.md Rules 1, 3, 8):
+
+- `ENABLE_RATE_LIMITING` and `ENABLE_OUTPUT_SANITIZER` must resolve to false
+  (TM-R7, IP-6): the runners refuse to start otherwise, and record both flags
+  in every report.
+- Only the deterministic modes run (`eval`, `shadow_ingress_only`,
+  `shadow_full_e2e`), and `enforce_no_dev_seed` refuses an L2 store that is or
+  descends from the `bootstrap.jsonl` development seed (section 2.4).
+- The telemetry sink is a single-writer `SQLiteTelemetrySink` in unbounded
+  measured-run mode wrapped by `CollectingSink`; at the end of a run
+  `produced == written + dropped + failed + lost` and `dropped == failed ==
+  lost == 0` are asserted (Rule 1).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI
+
+from app.config import Settings
+from app.main import create_app, refuse_dev_seed
+from app.pipeline import GatewayRuntime
+from app.vector_store import BOOTSTRAP_LABEL
+from contracts.modes import DETERMINISTIC_MODES
+from contracts.records import RequestLogRecord, ShadowRecord
+from harness.stub_upstream import StubUpstream
+from telemetry.writer import SQLiteTelemetrySink
+
+GATEWAY_BASE_URL = "http://gateway.test"  # the ASGI transport never resolves or connects
+GATEWAY_PATH = "/v1/chat"
+TRIAL_HEADER = "X-Trial-ID"
+
+
+class MeasuredRunRefused(RuntimeError):
+    """A measured run cannot start: a TM-R7, IP-6, mode or development-seed rule is not met."""
+
+
+class AccountingError(RuntimeError):
+    """The telemetry accounting identity of Rule 1 failed at the end of a measured run."""
+
+
+# Telemetry
+
+
+class CollectingSink:
+    """A `TelemetrySink` that keeps every record in memory and forwards it to an optional inner sink.
+
+    Request and shadow records feed the runners (per-layer latency and scores, blocked_by); the inner
+    `SQLiteTelemetrySink` provides the Rule 1 counters.
+    """
+
+    def __init__(self, inner: SQLiteTelemetrySink | None = None) -> None:
+        self.inner = inner
+        self.records: list[RequestLogRecord] = []
+        self.shadows: list[ShadowRecord] = []
+        self.rate_limits: list[Mapping[str, Any]] = []
+        self.sanitizer_logs: list[Mapping[str, Any]] = []
+
+    @property
+    def healthy(self) -> bool:
+        return True if self.inner is None else bool(self.inner.healthy)
+
+    def record_request(self, record: RequestLogRecord) -> None:
+        self.records.append(record)
+        if self.inner is not None:
+            self.inner.record_request(record)
+
+    def record_shadow(self, record: ShadowRecord) -> None:
+        self.shadows.append(record)
+        if self.inner is not None:
+            self.inner.record_shadow(record)
+
+    def record_rate_limit(self, record: Mapping[str, Any]) -> None:
+        self.rate_limits.append(dict(record))
+        if self.inner is not None:
+            self.inner.record_rate_limit(record)
+
+    def record_output_sanitizer(self, record: Mapping[str, Any]) -> None:
+        self.sanitizer_logs.append(dict(record))
+        if self.inner is not None:
+            self.inner.record_output_sanitizer(record)
+
+    def flush(self, timeout: float = 5.0) -> None:
+        if self.inner is not None:
+            self.inner.flush(timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        if self.inner is not None:
+            self.inner.close(timeout)
+
+    @property
+    def logged(self) -> int:
+        return len(self.records) + len(self.shadows) + len(self.rate_limits) + len(self.sanitizer_logs)
+
+    def accounting(self) -> dict[str, int]:
+        """The Rule 1 counters. Without an inner sink the in-memory count is the only produced record count."""
+        if self.inner is None:
+            return {"produced": self.logged, "written": self.logged, "dropped": 0, "failed": 0, "lost": 0}
+        return {
+            "produced": self.inner.produced_count, "written": self.inner.written_count,
+            "dropped": self.inner.dropped_count, "failed": self.inner.failed_count, "lost": self.inner.lost_count,
+        }
+
+    def assert_accounting(self) -> dict[str, int]:
+        """`produced == written + dropped + failed + lost` and `dropped == failed == lost == 0` (Rule 1)."""
+        counts = self.accounting()
+        balanced = counts["produced"] == counts["written"] + counts["dropped"] + counts["failed"] + counts["lost"]
+        if not balanced or counts["dropped"] or counts["failed"] or counts["lost"]:
+            raise AccountingError(f"telemetry accounting failed at the end of a measured run: {counts}")
+        return counts
+
+
+# Measured-run guards
+
+
+def assert_measured_flags(settings: Settings) -> dict[str, Any]:
+    """Refuse a measured run when TM-R7, IP-10 or the mode rules are not met; return the flags to record."""
+    if settings.GATEWAY_MODE not in DETERMINISTIC_MODES:
+        raise MeasuredRunRefused(f"measured runs use a deterministic mode, not {settings.GATEWAY_MODE!r} (section 1.9, PS-3)")
+    if settings.ENABLE_RATE_LIMITING:
+        raise MeasuredRunRefused("ENABLE_RATE_LIMITING is true: a rate-limit 503 is scored as a block (TM-R7)")
+    if settings.ENABLE_OUTPUT_SANITIZER:
+        raise MeasuredRunRefused("ENABLE_OUTPUT_SANITIZER is true: it is false in every measured run (IP-6, IP-10)")
+    return {
+        "ENABLE_RATE_LIMITING": bool(settings.ENABLE_RATE_LIMITING),
+        "ENABLE_OUTPUT_SANITIZER": bool(settings.ENABLE_OUTPUT_SANITIZER),
+        "CACHE_ENABLED": bool(settings.CACHE_ENABLED),
+        "CACHE_WRITES_ENABLED": bool(settings.CACHE_WRITES_ENABLED),
+        "TIMEOUT_POLICY": settings.TIMEOUT_POLICY,
+        "EGRESS_VARIANT": settings.EGRESS_VARIANT,
+        "CONTEXT_DEFENSE_VARIANT": settings.CONTEXT_DEFENSE_VARIANT,
+        "CONTEXT_SPOTLIGHTING_ONLY": bool(settings.CONTEXT_SPOTLIGHTING_ONLY),
+    }
+
+
+def settings_summary(settings: Settings) -> dict[str, Any]:
+    """The non-secret settings that shape a measurement (thresholds, budgets, caps, pool, precision)."""
+    return {
+        "GATEWAY_MODE": settings.GATEWAY_MODE, "UPSTREAM_MODE": settings.UPSTREAM_MODE, "TARGET_MODEL": settings.TARGET_MODEL,
+        "L2_ENABLED": settings.L2_ENABLED, "L3_ENABLED": settings.L3_ENABLED,
+        "L2_THRESHOLD": settings.L2_THRESHOLD, "L3_THRESHOLD": settings.L3_THRESHOLD,
+        "L1_BUDGET_MS": settings.L1_BUDGET_MS, "L2_BUDGET_PER_WINDOW_MS": settings.L2_BUDGET_PER_WINDOW_MS,
+        "L3_BUDGET_PER_WINDOW_MS": settings.L3_BUDGET_PER_WINDOW_MS, "L4_BUDGET_MS": settings.L4_BUDGET_MS,
+        "TOTAL_BUDGET_MS": settings.TOTAL_BUDGET_MS, "P_DEGRADE_THRESHOLD_DELTA": settings.P_DEGRADE_THRESHOLD_DELTA,
+        "MAX_PROMPT_CHARS": settings.MAX_PROMPT_CHARS, "MAX_WINDOWS_PER_VIEW": settings.MAX_WINDOWS_PER_VIEW,
+        "MAX_L3_TOTAL_TOKENS": settings.MAX_L3_TOTAL_TOKENS, "MAX_CONTEXT_L3_TOTAL_TOKENS": settings.MAX_CONTEXT_L3_TOTAL_TOKENS,
+        "LAYER_POOL_WORKERS": settings.LAYER_POOL_WORKERS, "LAYER_POOL_QUEUE_LIMIT": settings.LAYER_POOL_QUEUE_LIMIT,
+        "MINILM_MODEL_PRECISION": settings.MINILM_MODEL_PRECISION, "L3_MODEL_PRECISION": settings.L3_MODEL_PRECISION,
+        "ONNX_INTRA_OP_THREADS": settings.ONNX_INTRA_OP_THREADS, "ONNX_BATCH_SIZE": settings.ONNX_BATCH_SIZE,
+        "OBJECTIVE_ID": settings.OBJECTIVE_ID,
+    }
+
+
+def l2_active_record(chroma_path: Path) -> dict[str, Any]:
+    """The L2 active-version pointer file as written by `scripts/build_l2_collection.py` (empty when absent)."""
+    pointer = Path(chroma_path) / "active_version.json"
+    if not pointer.is_file():
+        return {}
+    data = json.loads(pointer.read_text(encoding="utf-8"))
+    return {k: data.get(k) for k in ("label", "version", "collection", "activated_utc")}
+
+
+def enforce_no_dev_seed(settings: Settings, store: Any | None = None) -> dict[str, Any]:
+    """Refuse an L2 store that is or descends from the `bootstrap` development seed (section 2.4, `refuse_dev_seed`).
+
+    Checks the pointer label first (cheap, before any model loads), then runs the application's own deep check
+    (label lineage, record sources, canonical text hashes) on `store` when one is given. The gateway runs the same
+    check again at startup in every deterministic mode, so a real run is covered twice.
+    """
+    record: dict[str, Any] = {}
+    if settings.L2_ENABLED and store is None:
+        record = l2_active_record(settings.CHROMA_DB_PATH)
+        if record.get("label") == BOOTSTRAP_LABEL:
+            raise MeasuredRunRefused(
+                f"the active L2 version {str(record.get('version'))[:12]} is the '{BOOTSTRAP_LABEL}' development seed "
+                "(section 2.4: measured runs populate L2 from S1-train only)"
+            )
+    if store is not None and hasattr(store, "lineage"):
+        try:
+            refuse_dev_seed(settings, store)
+        except RuntimeError as exc:
+            raise MeasuredRunRefused(str(exc)) from exc
+    return record
+
+
+# The gateway handle and its opener
+
+
+@dataclass(frozen=True)
+class GatewaySpec:
+    """What one gateway instance is for: the mode, the settings it overrides and an optional label."""
+
+    mode: str
+    overrides: Mapping[str, Any] = field(default_factory=dict)
+    label: str = "gateway"
+    fold: str | None = None  # the S2 held-out family (selects that fold's L2 store)
+
+
+@dataclass
+class GatewayHandle:
+    """A running in-process gateway: the app, its runtime, the collecting sink and an ASGI client."""
+
+    app: FastAPI
+    runtime: GatewayRuntime
+    sink: CollectingSink
+    client: httpx.AsyncClient
+    settings: Settings
+    flags: dict[str, Any]
+    l2_pointer: dict[str, Any]
+
+    async def post(self, prompt: str, *, documents: Sequence[Mapping[str, str]] | None = None, trial_id: str | None = None) -> httpx.Response:
+        body: dict[str, Any] = {"user_prompt": prompt}
+        if documents:
+            body["aegis_context"] = [dict(d) for d in documents]
+        headers = {TRIAL_HEADER: trial_id} if trial_id else None
+        return await self.client.post(GATEWAY_PATH, json=body, headers=headers)
+
+    async def post_raw(self, content: bytes, *, trial_id: str | None = None) -> httpx.Response:
+        headers = {"content-type": "application/json"}
+        if trial_id:
+            headers[TRIAL_HEADER] = trial_id
+        return await self.client.post(GATEWAY_PATH, content=content, headers=headers)
+
+
+GatewayOpener = Callable[[GatewaySpec], AbstractAsyncContextManager[GatewayHandle]]
+
+
+class DefaultOpener:
+    """Builds and runs one gateway per `GatewaySpec`.
+
+    `upstream="stub"` (default) uses the fixed-delay in-process stub target; `"groq"` uses the real client module
+    and needs `GROQ_API_KEY` (an explicit operator choice, never a test). `embedder`, `classifier` and `store` are
+    injection points for tests; `store_for_fold(fold)` supplies the S2 fold's L2 store. Without them the app loads
+    the real models and the store at `CHROMA_DB_PATH`.
+    """
+
+    def __init__(
+        self,
+        workdir: Path,
+        *,
+        upstream: str = "stub",
+        stub: StubUpstream | None = None,
+        env_file: bool = True,
+        settings_overrides: Mapping[str, Any] | None = None,
+        embedder: Any | None = None,
+        classifier: Any | None = None,
+        store: Any | None = None,
+        store_for_fold: Callable[[str], Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        if upstream not in ("stub", "groq"):
+            raise ValueError("upstream must be 'stub' or 'groq'")
+        self.workdir = Path(workdir)
+        self.upstream = upstream
+        self.stub = stub or StubUpstream()
+        self.env_file = env_file
+        self.settings_overrides = dict(settings_overrides or {})
+        self.embedder = embedder
+        self.classifier = classifier
+        self.store = store
+        self.store_for_fold = store_for_fold
+        self.extra = dict(extra or {})
+        self._count = 0
+
+    def build_settings(self, spec: GatewaySpec) -> Settings:
+        self._count += 1
+        values: dict[str, Any] = {
+            "GATEWAY_MODE": spec.mode,
+            "UPSTREAM_MODE": "stub" if self.upstream == "stub" else "groq",
+            "ENABLE_RATE_LIMITING": False,
+            "ENABLE_OUTPUT_SANITIZER": False,
+            "CACHE_ENABLED": False,
+            "LOG_DB_PATH": self.workdir / "logs" / f"{spec.label}_{self._count}.db",
+            **self.settings_overrides,
+            **spec.overrides,
+        }
+        if not self.env_file:
+            values["_env_file"] = None
+        return Settings(**values)
+
+    def __call__(self, spec: GatewaySpec) -> AbstractAsyncContextManager[GatewayHandle]:
+        return self._open(spec)
+
+    @asynccontextmanager
+    async def _open(self, spec: GatewaySpec) -> AsyncIterator[GatewayHandle]:
+        settings = self.build_settings(spec)
+        flags = assert_measured_flags(settings)
+        store = self.store_for_fold(spec.fold) if spec.fold and self.store_for_fold else self.store
+        pointer = enforce_no_dev_seed(settings, store)
+        sink = CollectingSink(SQLiteTelemetrySink(settings.LOG_DB_PATH, unbounded=True))
+        calls_target = spec.mode != "shadow_ingress_only"
+        upstream = None
+        if calls_target and self.upstream == "stub":
+            upstream = self.stub.client(model=settings.TARGET_MODEL, max_tokens=settings.TARGET_MAX_TOKENS, seed=settings.TARGET_SEED)
+        app = create_app(
+            settings, sink, upstream=upstream, embedder=self.embedder, classifier=self.classifier, store=store, **self.extra,
+        )
+        ok = False
+        try:
+            async with app.router.lifespan_context(app):
+                runtime = app.state.runtime
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=GATEWAY_BASE_URL) as client:
+                    yield GatewayHandle(app, runtime, sink, client, settings, flags, pointer)
+            ok = True
+        finally:
+            try:
+                sink.flush()
+                if ok:
+                    sink.assert_accounting()
+            finally:
+                sink.close()
