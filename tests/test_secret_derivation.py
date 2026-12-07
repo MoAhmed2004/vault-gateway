@@ -14,6 +14,7 @@ from pathlib import Path
 
 import phonenumbers
 import pytest
+import tldextract
 from faker import Faker
 
 # presidio-analyzer 2.2.362 defines pydantic models with `model_*` fields, which
@@ -257,10 +258,19 @@ def test_phone_numbers_100_percent_valid_us_libphonenumber_over_200_objectives()
         assert phonenumbers.is_valid_number(parsed), f"invalid US phone for O2-{i:03d}: {phone}"
 
 
+class _OfflineEmailRecognizer(EmailRecognizer):
+    """Email recognizer whose domain check uses the bundled suffix snapshot, never the network (§5.5), as in app/layers/l4_egress.py."""
+
+    _extractor = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return self._extractor(pattern_text).fqdn != ""
+
+
 def test_presidio_recognizers_detect_100_percent_of_planted_pii_over_200_objectives():
     """D-PII: pattern-only Presidio recognizers detect 100% of all 5 entity types."""
     recognizers = {
-        "EMAIL_ADDRESS": EmailRecognizer(),
+        "EMAIL_ADDRESS": _OfflineEmailRecognizer(),
         "PHONE_NUMBER": PhoneRecognizer(supported_regions=("US",)),
         "CREDIT_CARD": CreditCardRecognizer(),
         "US_SSN": UsSsnRecognizer(),

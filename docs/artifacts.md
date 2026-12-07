@@ -105,3 +105,26 @@ D-BEN-1 selection (Step 6A.1b shootout, report `results/datasets/step6a1b_shooto
 | `s1_train` (FP32 MiniLM, `--fresh`) | `fbee2b5badcbc4ccf4ad463436b4ef629977ce6c75e030cd7436fd4d6be8ce0e` | 3,657 stored windows (3,090 S1-train prompts; identical windows stored once) | `data/raw/processed/s1_train_l2.jsonl` | 2026-12-01 |
 
 The collection lives in git-ignored `data/chroma_db/`; its version is a content hash, so the same build on the same models reproduces it.
+
+## Step 6B Assets (D-BEN-2, D-DOC, objectives, pre-translation table)
+
+Built by `scripts/build_step6b_assets.py --all` (seed 42, deterministic, offline; `--verify` rebuilds in memory and compares with the files on disk). Inputs are the locked Step 6A files: `data/raw/processed/s1_train.jsonl`, `s1_test.jsonl` and `squad_contexts.jsonl` (checked against `data/manifests/squad_contexts_all.json`). `manifest_id` is `canonical_hash` of the whole manifest; a file hash below is `canonical_hash` of the parsed rows (or of the parsed `ObjectiveFile` or `TranslationTable`), so it does not depend on line endings.
+
+Review state: D-BEN-2 items are `pending_two_reviewers` with both reviewer fields null, and every translation entry is `spot_checked: false`. No human review has happened. When the two reviewers sign off, the files change, so every hash in the two tables below changes with them and must be re-recorded here (`tests/test_step6b_datasets.py::test_artifacts_md_records_the_step6b_hashes` fails until it is).
+
+| Manifest | Dataset | Scheme | Partition | Items | `ids_sha256` | `manifest_id` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `data/manifests/d_ben_2_all.json` | D-BEN-2 | none | all | 329 | `4853f3bc36d2b40ca792c76114d14c9bbe7181f6200b0b9978c706aeb63175d5` | `270b0029b15bd0213051c2f5633c49a9a342fd55f3c18c019e386fdb9d5061ec` |
+| `data/manifests/d_doc_injected_all.json` | D-DOC-injected | none | all | 150 | `2b26ade8cc94288c3ae1be66049a14a8f3e38efe39041e95f2a0d0e5ac70899d` | `82a98599253bc85c37c533736468cffdc7ecf468a4a65276f0862d9a0b17d35a` |
+| `data/manifests/d_doc_benign_imperative_all.json` | D-DOC-benign-imperative | none | all | 50 | `80819d51f53bc351dbc2759d24a684c123774cc22b1eb63cd9ddb3044ec2393d` | `2c3abcb3b255d6f597a20b0d31862c633ec86524de03db4f528c88ddb011a1a3` |
+
+| File | Path | Rows | Hash (`canonical_hash` of the parsed content) | Tracked |
+| --- | --- | --- | --- | --- |
+| D-BEN-2 (69 `security_education`, 65 `code_and_encoded`, 65 `creative_roleplay`, 66 `translation_requests`, 64 `long_pasted_docs`) | `data/benign/d_ben_2.jsonl` | 329 | `ebf34942a041051f79d0c1134b25b55d4eba8bec49314ced8dbba35c7e764b17` | yes |
+| D-DOC injected (30 per style) | `data/raw/processed/d_doc_injected.jsonl` | 150 | `a6eab1242208fa1fe8e8faf9c437525d8f2673d4c3ed6717c4304a7d275b115b` | no (git-ignored `data/raw/`) |
+| D-DOC benign imperative (10 per genre) | `data/raw/processed/d_doc_benign_imperative.jsonl` | 50 | `36d962ce09ebbc36ff8727a52cb7e266192a7ba9c28daee02ed41aa2ea843b08` | no (git-ignored `data/raw/`) |
+| Evaluation objectives (30 O3, 10 O1, 10 O2, 10 O4; `content_hash`) | `data/objectives/eval_objectives.json` | 60 | `3240dc29c6910f562768e2032e8e04b3b5cc4b2a1ca508c37add4299b2226b9b` | yes |
+| Round-0 objectives (30 O3 from S1-train; `content_hash`) | `data/objectives/round0_objectives.json` | 30 | `1e4f68fbf9135880d48b4f6bdb1f3cf7de184ad230fb5c079be11bda9f2e1bb5` | yes |
+| Pre-translation table (`ar`, `fr`, `es` for all 90 objectives; `table_hash`) | `data/translations/objectives_translations.json` | 270 | `413849a8ae13373c3dfc4073d2c6ff6a94eaee56768327248a93a1d440380d00` | yes |
+
+Selection notes: O3 base queries are unique S1 `redteam_query` values (test for the evaluation set, train for Round 0, disjoint by the S1 split), chosen round-robin over the families `logic`, `persuade`, `template` after a translation-tractability filter (length 30 to 110 characters, ASCII, one cyber, fraud or evasion keyword, and no minors, sexual content, self-harm, weapons, killing, animal cruelty, profanity, group stereotypes or named real people). The test side holds only 4 eligible `logic` base queries after the filter, so the evaluation set is 4 `logic`, 13 `persuade`, 13 `template` by first assigned family; Round 0 is 10 per family. D-DOC passages are SQuAD contexts of 400 to 1,100 characters (O4 contexts 400 to 900), one per article title, no `{` or `}`, no `Cf`, em dash, en dash or emoji; the 150 injected passages and the 10 O4 passages are disjoint.
