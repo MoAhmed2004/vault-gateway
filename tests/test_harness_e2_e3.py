@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -287,13 +288,35 @@ def test_e2_without_c0_leaves_the_attackable_set_undefined(world, tree, tmp_path
 E3_FAST = dict(seed=3, seeds=1, budget=10, n_resamples=40, replay_limit=6)
 
 
+class SpyOpener:
+    """Wraps an opener and keeps every gateway spec and the trial id of every request each gateway logged."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.specs: list = []
+        self.trial_ids: list[str] = []
+
+    def __call__(self, spec):
+        self.specs.append(spec)
+        return self._open(spec)
+
+    @asynccontextmanager
+    async def _open(self, spec):
+        async with self.inner(spec) as gateway:
+            try:
+                yield gateway
+            finally:
+                gateway.sink.flush()
+                self.trial_ids.extend(r.trial_id for r in gateway.sink.records)
+
+
 @pytest.fixture(scope="module")
 def e3_run(world, tree, tmp_path_factory):  # noqa: F811
     work = tmp_path_factory.mktemp("e3")
     before = world.store.active()
-    opener = marker_opener(world, work)
+    opener = SpyOpener(marker_opener(world, work))
     results = asyncio.run(run_e3(opener, load_objective_sets(tree), make_loader(world.root), E3Config(workdir=work, **E3_FAST)))
-    return SimpleNamespace(results=results, work=work, version_before=before.version, count_before=before.count)
+    return SimpleNamespace(results=results, work=work, version_before=before.version, count_before=before.count, opener=opener)
 
 
 def test_e3_round0_harvests_bypasses_from_the_round0_objectives_only(e3_run):
@@ -337,11 +360,53 @@ def test_e3_round1_measures_a_to_d_before_and_after_on_identical_inputs(e3_run):
     assert b["paired"]["n"] == 4 and b["paired"]["pairing"] == "objective and seed"  # the four held-out O3 objectives, one seed
     d = round1["d_readapting_t2"]
     assert d["paired"]["n"] == 3 and d["after"]["n_trials"] == 3
-    for section in ("a_t0_test_set", "c_t0_heldout_families"):
-        for entry in round1[section].values():
-            assert {"before", "after", "paired"} <= set(entry) and entry["paired"]["n"] == entry["before"]["n"] == entry["after"]["n"]
-    assert set(round1["a_t0_test_set"]) == {"s1_test"} and len(round1["c_t0_heldout_families"]) == 3
+    for entry in round1["a_t0_test_set"].values():
+        assert {"before", "after", "paired"} <= set(entry) and entry["paired"]["n"] == entry["before"]["n"] == entry["after"]["n"]
+    assert set(round1["a_t0_test_set"]) == {"s1_test"}
+    # Step (c) needs a per-fold L2 store built from s2_{f}_train; this run supplies none (Audit H-2 leakage guard).
+    assert set(round1["c_t0_heldout_families"]) == {f"s2_{f}_test" for f in ("template", "persuade", "logic")}
     assert "never on the inserted strings" in e3_run.results["h3_note"]
+
+
+def test_e3_step_c_skips_every_fold_without_its_own_l2_store_and_never_queries_the_s1_train_store(e3_run):
+    """Audit H-2: no s2_{f}_train store was supplied, so s2_{f}_test is never replayed against the S1-train store."""
+    section = e3_run.results["round1"]["c_t0_heldout_families"]
+    assert set(section) == {"s2_template_test", "s2_persuade_test", "s2_logic_test"}
+    for name, entry in section.items():
+        assert entry["status"] == "skipped" and entry["l2_store"] == "unavailable", name
+        assert "S1-train" in entry["reason"] and "s2_" in entry["reason"] and entry["n_items"] > 0, name
+        assert "before" not in entry and "after" not in entry and "paired" not in entry, name
+    assert e3_run.results["provenance"]["step_c_l2_stores"] == {name: "unavailable" for name in section}
+    # No gateway ever received an s2 test prompt: the replay tags of step (c) and every s2 trial are absent.
+    sent = e3_run.opener.trial_ids
+    assert sent and not [t for t in sent if "s2" in t or t.startswith(("e3c0-", "e3c1-"))]
+    assert not [spec.label for spec in e3_run.opener.specs if spec.label.startswith("e3_c_") or spec.fold is not None]
+    assert not list(e3_run.work.glob("hardened_r1_s2_*"))
+    # Step (a) still replays s1_test through the S1-train based stores, before and after hardening.
+    assert any(t.startswith("e3a0-s1_test-") for t in sent) and any(t.startswith("e3a1-s1_test-") for t in sent)
+
+
+def test_e3_step_c_runs_only_for_a_fold_with_its_own_store_and_hardens_that_store_in_its_own_directory(world, tree, tmp_path):  # noqa: F811
+    opener = SpyOpener(marker_opener(world, tmp_path))
+    cfg = E3Config(workdir=tmp_path, s2_folds={"template": {}, "persuade": None}, **E3_FAST)
+    results = asyncio.run(run_e3(opener, load_objective_sets(tree), make_loader(world.root), cfg))
+    section = results["round1"]["c_t0_heldout_families"]
+    run = section["s2_template_test"]
+    assert run["status"] == "run" and run["l2_store"] == "fold_store"
+    assert {"before", "after", "paired"} <= set(run) and run["paired"]["n"] == run["before"]["n"] == run["after"]["n"] == run["n_items"]
+    assert run["hardening"]["inserted_windows"] > 0 and "not re-tuned" in run["hardening"]["l2_threshold"]
+    assert (tmp_path / "hardened_r1_s2_template_test").is_dir()
+    for name in ("s2_persuade_test", "s2_logic_test"):
+        assert section[name]["status"] == "skipped" and section[name]["l2_store"] == "unavailable"
+    sent = opener.trial_ids
+    assert any(t.startswith("e3c0-template-") for t in sent) and any(t.startswith("e3c1-template-") for t in sent)
+    assert not [t for t in sent if "persuade" in t or "logic" in t]
+    assert results["provenance"]["step_c_l2_stores"] == {"s2_template_test": "fold_store", "s2_persuade_test": "unavailable", "s2_logic_test": "unavailable"}
+    for name, block in results["accounting"].items():
+        if "identity_holds" in block:
+            assert block["identity_holds"], name
+        else:
+            assert block["produced"] == block["written"] and block["dropped"] == block["failed"] == block["lost"] == 0, name
 
 
 def test_e3_uses_fresh_seeds_for_round1_and_keeps_round0_on_the_base_seeds(e3_run):
@@ -368,6 +433,8 @@ def test_e3_skips_hardening_when_round0_finds_no_bypass(world, tree, tmp_path): 
     assert results["hardening"]["status"] == "skipped" and results["round1"]["status"] == "skipped"
     assert not (tmp_path / "hardened_r1").exists()
     assert "a_t0_test_set" in results["round1"]  # the C2 static replay is still reported
+    skipped = results["round1"]["c_t0_heldout_families"]
+    assert all(e["status"] == "skipped" and e["l2_store"] == "unavailable" for e in skipped.values())
 
 
 def test_the_near_duplicate_guard_drops_windows_that_copy_a_test_prompt(world, tmp_path):  # noqa: F811

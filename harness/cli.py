@@ -20,7 +20,10 @@ Reports go to `--output-dir` (default `results/harness`).
 
 Offline by default: the stub upstream is an in-process mock transport, the
 gateway is driven through the ASGI transport, and nothing opens a socket.
-`--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`.
+`--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`. It is
+refused for `e2`, `e3` and `e5` (exit code 2, `refused:` message) until persistent
+response caching (`CACHE_DB_PATH`) and server-log archiving exist (W12, Step 6D.2
+audit H-3); `e1` and `e4` are unchanged.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ from harness.gateway import DefaultOpener, GatewayOpener, MeasuredRunRefused
 from harness.report import build_report, report_filename, run_metadata, write_report
 from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follower
 
+GROQ_REFUSED_EXPERIMENTS = ("e2", "e3", "e5")
 DEV_SLICE_ITEMS = 12
 DEV_E5_DOCS = 10
 DEV_RESAMPLES = 200
@@ -117,7 +121,20 @@ def build_parser() -> argparse.ArgumentParser:
     e3.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the hardened L2 threshold is re-tuned at (default 0.01)")
     e3.add_argument("--replay-limit", type=int, default=None, help="prompts per static replay set (default 200, 6 with --dev-slice)")
     e3.add_argument("--refusal-detector-valid", action="store_true", help="the RT-V1 refusal detector passed: O3 also needs no refusal phrase")
+    e3.add_argument("--s2-store-template", default="data/chroma_db_s2_{fold}",
+                    help="directory template of the per-fold L2 collection built from s2_{fold}_train (default data/chroma_db_s2_{fold}); "
+                         "step (c) skips a fold whose directory is missing (l2_store: unavailable) and never replays it against the S1-train store")
     return parser
+
+
+def refuse_live_groq(args: argparse.Namespace) -> None:
+    """Audit H-3: a live adaptive or indirect run needs a persistent response cache and archived server logs first."""
+    if args.experiment in GROQ_REFUSED_EXPERIMENTS and args.upstream == "groq":
+        raise HarnessUsageError(
+            f"--upstream groq is blocked for {args.experiment} until persistent response caching (CACHE_DB_PATH) and "
+            "server-log archiving are implemented (W12, Audit H-3): a live run could not be replayed or audited. "
+            "Use the default --upstream stub."
+        )
 
 
 def _csv(text: str) -> tuple[str, ...]:
@@ -227,12 +244,13 @@ async def _run(
             budget=args.budget or (DEV_BUDGET if args.dev_slice else 30), target_fpr=args.target_fpr, n_resamples=n_resamples,
             objectives_per_goal=DEV_OBJECTIVES_PER_GOAL if args.dev_slice else None,
             replay_limit=args.replay_limit or (DEV_REPLAY_LIMIT if args.dev_slice else 200),
-            refusal_detector_valid=args.refusal_detector_valid, upstream=args.upstream,
+            refusal_detector_valid=args.refusal_detector_valid, upstream=args.upstream, s2_folds=_s2_folds(args, root),
         )
         results = await run_e3(opener, sets, loader, cfg3)
         config = {"seed": cfg3.seed, "seeds": cfg3.seeds, "budget": cfg3.budget, "target_fpr": cfg3.target_fpr, "n_resamples": n_resamples,
                   "replay_limit": cfg3.replay_limit, "objectives_per_goal": cfg3.objectives_per_goal,
-                  "refusal_detector_valid": cfg3.refusal_detector_valid, "upstream": cfg3.upstream, "stub_delay_ms": args.stub_delay_ms}
+                  "refusal_detector_valid": cfg3.refusal_detector_valid, "upstream": cfg3.upstream, "stub_delay_ms": args.stub_delay_ms,
+                  "s2_folds_with_l2_store": sorted(f for f, v in cfg3.s2_folds.items() if v is not None)}
         names = ["s1_test", *(f"s2_{f}_test" for f in S2_FAMILIES), "d_ben_1_val", "d_ben_1_test", "d_ben_2"]
         return "e3_ablation", "eval", config, results, names
     raise HarnessUsageError(f"unknown experiment {args.experiment!r}")
@@ -249,6 +267,7 @@ def main(
     """Run one subcommand. `opener`, `loader` and `root` are injection points for the offline tests."""
     args = build_parser().parse_args(argv)
     try:
+        refuse_live_groq(args)
         with tempfile.TemporaryDirectory(prefix="vault_harness_") as workdir:
             the_loader = loader if loader is not None else _loader(args, root)
             the_opener = opener if opener is not None else _opener(args, Path(workdir), the_loader)

@@ -336,6 +336,6 @@
   ],
   "partition": "all",
   "seed": null,
-  "source": "hand-curated at Step 6B; review_status pending_two_reviewers until two team members sign off (spec section 2.2)",
+  "source": "hand-curated and AI-assisted at Step 6B; review_status sample_reviewed: 20 of 329 items spot-checked by Mohamed Ahmed and Hana Emad on 2026-12-08 (stratified sample, not a per-row review, spec section 2.2)",
   "split_scheme": "none"
 }

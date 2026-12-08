@@ -2,10 +2,17 @@
 
 E4 drives the real gateway in process through the ASGI transport (no socket,
 section 5.5) against the fixed-delay stub upstream, so timings measure the
-gateway and not a provider's free-tier throttling (section 2.1). Cache writes are
-bypassed (`CACHE_ENABLED=false`) and log records are held in memory and flushed
-after the run (IP-8). Rate limiting must be off (TM-R7): `harness.gateway`
-refuses to start otherwise and the flags are recorded.
+gateway and not a provider's free-tier throttling (section 2.1). The load rig is
+an in-process ASGI client, not Locust or k6. Cache writes are bypassed
+(`CACHE_ENABLED=false`). Log records are not held in memory only: the gateway's
+`SQLiteTelemetrySink` (unbounded, single writer thread) writes to a temporary
+SQLite file during the run, so its disk writes are part of the measured
+latency. An in-memory-only sink flushed after the run (IP-8, backlog item M-2,
+before W14) and an external k6 throughput run (W23) are scheduled in the
+post-freeze backlog (AGENTS.md), and the throughput figures here are in-process
+figures. Rate limiting must be
+off (TM-R7): `harness.gateway` refuses to start otherwise and the flags are
+recorded.
 
 For every ingress policy (TM-R5: P-open, P-degrade, P-closed), concurrency level
 (1, 8 and 32 by default, section 2.5) and payload class, the runner performs a

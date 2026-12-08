@@ -721,6 +721,39 @@ def test_cli_e2_and_e3_are_wired_since_step_6c2_and_refuse_cleanly_without_objec
         assert code == 2 and lines[0].startswith("refused:") and "6C.2" not in lines[0] and not out_dir.exists()
 
 
+@pytest.mark.parametrize("name", ["e2", "e3", "e5"])
+def test_cli_refuses_upstream_groq_for_e2_e3_and_e5_without_calling_any_upstream(tmp_path, name):
+    """Audit H-3: no persistent response cache and no archived server logs yet, so a live run is refused before any setup."""
+    touched: list[str] = []
+
+    def opener(spec):
+        touched.append("opener")
+        raise AssertionError("the gateway opener must not be called")
+
+    def loader(dataset):
+        touched.append("loader")
+        raise AssertionError("no dataset may be loaded")
+
+    lines: list[str] = []
+    out_dir = tmp_path / "reports"
+    code = cli.main([name, "--upstream", "groq", "--dev-slice", "--output-dir", str(out_dir)], opener=opener, loader=loader, out=lines.append)
+    assert code == 2 and touched == [] and not out_dir.exists()
+    assert len(lines) == 1 and lines[0].startswith("refused:")
+    assert "--upstream groq" in lines[0] and name in lines[0] and "CACHE_DB_PATH" in lines[0] and "H-3" in lines[0]
+
+
+def test_cli_groq_refusal_covers_only_e2_e3_and_e5_and_never_blocks_the_stub():
+    parser = cli.build_parser()
+    for name in ("e2", "e3", "e5"):
+        with pytest.raises(cli.HarnessUsageError, match="refused|blocked"):
+            cli.refuse_live_groq(parser.parse_args([name, "--upstream", "groq"]))
+        cli.refuse_live_groq(parser.parse_args([name, "--upstream", "stub"]))
+        cli.refuse_live_groq(parser.parse_args([name]))
+    for name in ("e1", "e4"):
+        cli.refuse_live_groq(parser.parse_args([name, "--upstream", "groq"]))
+    assert cli.GROQ_REFUSED_EXPERIMENTS == ("e2", "e3", "e5")
+
+
 def test_cli_rejects_unknown_subcommands_and_bad_flags():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["e9"])

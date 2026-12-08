@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.onnx binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.zip binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary

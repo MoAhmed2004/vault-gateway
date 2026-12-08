@@ -10,9 +10,12 @@ The tracked files (`data/benign/`, `data/objectives/`, `data/translations/`,
 need the git-ignored `data/raw/processed/` inputs, so those tests skip on a
 fresh clone that has not run `scripts/prepare_datasets.py`.
 
-Review honesty: no test asserts that a human review happened. A test fails if
-an item claims a sign-off without two reviewers, never because a sign-off is
-still pending.
+Review honesty: the review state of D-BEN-2 and the translation table is the
+committed sign-off record `data/manifests/step6b_signoff.json` (a stratified
+sample spot check by two named reviewers, `sample_reviewed`, never a per-row
+full review). The tests pin that state and the way the builder applies it. A
+test fails if an item claims a sign-off without two distinct reviewers, if the
+record and the data files disagree, or if `--verify` finds a stale file.
 """
 
 from __future__ import annotations
@@ -155,6 +158,91 @@ def test_ben2_review_state_is_never_fabricated(ben2):
             assert row["reviewer_1"] is None and row["reviewer_2"] is None, row["id"]
         else:
             assert row["reviewer_1"] and row["reviewer_2"] and row["reviewer_1"] != row["reviewer_2"], row["id"]
+
+
+def load_signoff_record() -> dict:
+    return json.loads(b.SIGNOFF_PATH.read_text(encoding="utf-8"))
+
+
+def test_signoff_record_is_committed_key_sorted_lf_json_with_the_recorded_state():
+    raw = b.SIGNOFF_PATH.read_bytes()
+    assert b"\r" not in raw
+    record = json.loads(raw.decode("utf-8"))
+    assert raw.decode("utf-8") == json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    assert record["review_date"] == "2026-12-08"
+    assert record["review_method"] == "stratified_sample_spot_check"
+    assert record["generation_provenance"] == "ai_assisted_human_spot_checked"
+    ben2 = record["d_ben_2"]
+    assert (ben2["sample_size"], ben2["total_rows"], ben2["option_b_applied"]) == (20, 329, True)
+    trans = record["translations"]
+    assert (trans["sample_size"], trans["total_entries"], trans["spot_checked"]) == (15, 270, True)
+    assert set(trans["reviewers_by_language"]) == {"ar", "fr", "es"}
+    assert b.load_signoff() == record
+
+
+def test_ben2_is_signed_off_as_a_sample_review_by_two_distinct_named_reviewers(ben2):
+    ben2_record = load_signoff_record()["d_ben_2"]
+    assert len(ben2) == ben2_record["total_rows"] == 329
+    assert {r["review_status"] for r in ben2} == {"sample_reviewed"}
+    assert {r["reviewer_1"] for r in ben2} == {"Mohamed Ahmed"}
+    assert {r["reviewer_2"] for r in ben2} == {"Hana Emad"}
+
+
+def test_every_translation_is_spot_checked_per_the_signoff_record(table):
+    record = load_signoff_record()["translations"]
+    assert len(table.entries) == record["total_entries"] == 270
+    assert all(e.spot_checked is True for e in table.entries)
+    for language, names in record["reviewers_by_language"].items():
+        assert len(set(names)) == 2, language
+
+
+def test_ben2_manifest_source_no_longer_says_pending():
+    manifest = load_manifest("d_ben_2_all.json")
+    assert "pending" not in manifest.source.lower()
+    assert "sample_reviewed" in manifest.source and "20 of 329" in manifest.source
+    assert "Mohamed Ahmed" in manifest.source and "Hana Emad" in manifest.source
+    assert manifest.source == b.signoff_source_text(load_signoff_record())
+
+
+def test_builder_without_a_signoff_record_stays_pending():
+    pending = b.ben2_manifest([{"id": "dben2-sec-001"}])
+    assert "pending_two_reviewers" in pending.source
+
+
+def _signoff_with(tmp_path, mutate) -> Path:
+    record = load_signoff_record()
+    mutate(record)
+    path = tmp_path / "step6b_signoff.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r["d_ben_2"].update(reviewer_2="Mohamed Ahmed"),
+        lambda r: r["d_ben_2"].update(reviewer_1=None),
+        lambda r: r["d_ben_2"].update(review_status="approved"),
+        lambda r: r["d_ben_2"].update(sample_size=329),
+        lambda r: r["translations"].update(spot_checked=False),
+        lambda r: r["translations"]["reviewers_by_language"].pop("es"),
+        lambda r: r["translations"]["reviewers_by_language"].update(fr=["Hana Emad"]),
+        lambda r: r.update(review_method="full_review"),
+    ],
+)
+def test_loader_rejects_a_signoff_record_that_overclaims_or_is_incomplete(tmp_path, mutate):
+    with pytest.raises(ValueError, match="sign-off record"):
+        b.load_signoff(_signoff_with(tmp_path, mutate))
+
+
+def test_builder_rejects_a_signoff_record_whose_totals_do_not_match_the_build():
+    record = load_signoff_record()
+    record["d_ben_2"]["total_rows"] = 330
+    with pytest.raises(ValueError, match="sign-off record names 330"):
+        b.check_signoff_totals(record, ben2_rows=329)
+    record["translations"]["total_entries"] = 271
+    with pytest.raises(ValueError, match="sign-off record names 271"):
+        b.check_signoff_totals(record, translation_entries=270)
 
 
 def test_ben2_texts_are_exactly_deduplicated(ben2):
@@ -541,17 +629,7 @@ def test_builder_writes_unchecked_translations():
 
 
 def _normalized(path: Path, text: str) -> str:
-    if path == b.D_BEN_2_PATH:
-        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
-        for row in rows:
-            for field in ("review_status", "reviewer_1", "reviewer_2"):
-                row.pop(field)
-        return json.dumps(rows, sort_keys=True)
-    if path == b.TRANSLATIONS_PATH:
-        data = json.loads(text)
-        for entry in data["entries"]:
-            entry.pop("spot_checked")
-        return json.dumps(data, sort_keys=True)
+    """Strict: review fields included. Only the line ending of a Windows working tree is normalized."""
     return text.replace("\r\n", "\n")
 
 
@@ -564,6 +642,13 @@ def test_committed_assets_equal_a_fresh_deterministic_build():
         assert _normalized(path, path.read_text(encoding="utf-8")) == _normalized(path, text), path.name
     again = b.build_all()
     assert again == outputs
+
+
+@needs_processed
+def test_build_verify_exits_zero_with_no_stale_file(capsys):
+    assert b.main(["--verify"]) == 0
+    captured = capsys.readouterr().out
+    assert "verify: OK" in captured and "STALE" not in captured
 
 
 def test_spotcheck_export_samples_15_translations_and_20_items(tmp_path):

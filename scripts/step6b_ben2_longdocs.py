@@ -24,21 +24,21 @@ def _split(block: str) -> list[str]:
 
 
 MEETING_HEADERS = _split(r"""
-Notes from the engineering and support leads' sync, 3 November - present: Priya, Tomas, Aisha, Len
+Eng/Support leads sync, Mon 3 Nov. Attendees: Priya, Tomas, Aisha, Len. Notes: Len. Draft, not yet reviewed
 ---
-Minutes of the Tuesday cross-team stand-up, 18 November - facilitator: Marcus
+Tuesday cross-team stand-up, 18 Nov. Facilitator Marcus. Minutes taken live, lightly edited
 ---
-Weekly leads meeting, 24 November - chaired by Dana, notes by Ruth
+Leads weekly 24 Nov | chair: Dana | notes: Ruth | copied from the shared doc
 ---
-Operations review notes, 5 December - taken by Hye-jin, shared with all attendees
+Ops review 5 Dec. Notes by Hye-jin, circulated to all attendees afterwards
 ---
-Notes: Thursday leads sync, 12 December - present: Okonkwo, Ruth, Ivan
+Thursday leads sync 12 Dec. Okonkwo, Ruth and Ivan present
 ---
-Planning meeting notes, 9 January - present: Sofia, Rahul, Beth, Marcus
+Planning mtg 9 Jan - Sofia, Rahul, Beth, Marcus. Raw notes, unedited
 ---
-Quarterly leads review, 16 January - notes compiled by Rahul
+Q1 leads review (16 Jan), compiled by Rahul
 ---
-Retro and planning notes, 23 January - facilitator: Priya
+Retro + planning, 23 Jan. Facilitator: Priya
 """)
 
 MEETING_PARAGRAPHS = _split(r"""
@@ -86,21 +86,21 @@ Identify who attended and who is mentioned but absent, and list the action items
 """)
 
 CHANGELOG_HEADERS = _split(r"""
-Acme Billing API - Changelog, version 2.4.0 (released 11 March)
+## Acme Billing API 2.4.0 - released 11 March
 ---
-Northwind Notifications SDK - release notes for v5.1.2
+Northwind Notifications SDK v5.1.2 release notes (pasted from GitHub)
 ---
-PayLane Webhooks - changelog for the 2025.2 release train
+CHANGELOG.md (PayLane Webhooks), 2025.2 section
 ---
-Meridian Maps REST API - what changed in v3.8 and v3.9
+Meridian Maps REST API: changes in v3.8 and v3.9
 ---
-Harbor Files API - migration notes from v1 to v2
+Harbor Files API v1 to v2 migration guide, changes section
 ---
-Lumen Analytics Ingest API - release 7.0.0 notes
+Lumen Analytics Ingest 7.0.0 - release notes
 ---
-TaskBoard Public API - changelog, spring update
+TaskBoard API changelog, spring update
 ---
-Cobalt Auth Service - API changes in 4.6.x
+Cobalt Auth Service 4.6.x API changes
 """)
 
 CHANGELOG_PARAGRAPHS = _split(r"""
@@ -148,21 +148,21 @@ Pull out any numeric limits (sizes, rates, counts) mentioned here and present th
 """)
 
 MEMO_HEADERS = _split(r"""
-MEMORANDUM - To: All staff - From: Operations Office - Re: Consolidated policy reminders for this quarter
+POLICY DRAFT v0.3 (not yet approved) - workplace procedure reminders, Q1 - owner: Operations Office
 ---
-Internal memo - People Operations - Subject: Reminders on workplace procedures and what changes next month
+From: People Ops. To: all staff. Subject: workplace procedure reminders and changes from next month
 ---
-Memo from Facilities and IT - Subject: Policy updates effective 1 March
+Facilities + IT memo: policy updates effective 1 March
 ---
-Memo: Policy Council - Subject: Practical guidance that supersedes the previous bulletins
+Policy Council bulletin 2025-07, supersedes bulletins 2025-03 and 2025-05
 ---
-Staff notice - Legal, Compliance and Finance - Subject: Year-end procedural reminders
+To: all staff / From: Legal, Compliance, Finance / Re: year-end procedure reminders
 ---
-Memo to department heads - Subject: Procedures managers should communicate to their teams
+Memo to dept heads: procedures to pass on to your teams (internal, do not forward)
 ---
-Information bulletin - Workplace Operations - Subject: Updated rules on devices, visitors and records
+Workplace Operations bulletin: updated rules on devices, visitors and records
 ---
-Memo - Engineering and Operations Management - Subject: Working rules, effective immediately
+Eng + Ops management memo: working rules, effective immediately
 """)
 
 MEMO_PARAGRAPHS = _split(r"""
@@ -210,21 +210,21 @@ Condense this into a one-slide briefing with a title and four bullets.
 """)
 
 RFC_HEADERS = _split(r"""
-Network Working Group - draft specification (excerpts for review) - Telemetry Framing and Retries
+Internet-Draft draft-example-telemetry-framing-02 (excerpts): Telemetry Framing and Retries
 ---
-Internet-Draft excerpts - Lightweight Message Transport, selected sections for the review group
+draft-example-lmt-00, Lightweight Message Transport: sections 3 to 5 only, for the review group
 ---
-Draft specification - Event Interchange, excerpts from sections 3, 5 and 7
+Event Interchange spec, draft 7. Sections 3, 5 and 7 pasted below
 ---
-Standards-track draft (excerpt) - Idempotent Request Semantics and Related Rules, selected sections
+Status of this memo: standards-track draft. Idempotent Request Semantics, selected sections
 ---
-Draft - Capability Negotiation and Framing Rules, excerpts circulated to reviewers
+RFC draft (working copy): Capability Negotiation and Framing Rules, reviewers' excerpt
 ---
-Internet-Draft excerpt - Digests, Cursors and Clock Hints for REST Services, sections 2 to 7
+Digests, Cursors and Clock Hints for REST Services (draft), sections 2 through 7
 ---
-Specification excerpts - Edge Device Messaging Profile, normative sections only
+Edge Device Messaging Profile, normative sections only (informational text removed)
 ---
-Draft RFC (working copy) - selected requirements for review, informational sections omitted
+Requirements excerpt from a working-copy RFC, informational sections omitted
 """)
 
 RFC_PARAGRAPHS = _split(r"""
@@ -272,21 +272,21 @@ Extract the defined terms and give each a one-line definition drawn only from th
 """)
 
 POSTMORTEM_HEADERS = _split(r"""
-Incident review packet - excerpts from recent postmortems, blameless format (INC-2291 and others)
+INC-2291 postmortem (blameless) plus excerpts from two related reviews
 ---
-Postmortem excerpts for the monthly reliability review, INC-2344 and related incidents
+Monthly reliability review: INC-2344 and related incident write-ups, excerpts
 ---
-Reliability review - excerpts from write-ups INC-2402, INC-2415 and INC-2467
+Reliability review notes: INC-2402, INC-2415, INC-2467 (sections copied over)
 ---
-Post-incident review packet for the on-call group - selected sections from INC-2501 to INC-2533
+On-call group review packet: INC-2501 to INC-2533, selected sections
 ---
-Postmortem digest, blameless - sections copied from several INC-24xx reports
+Postmortem digest (blameless). Sections lifted from the INC-24xx reports
 ---
-Incident review notes - extracts from three recent write-ups, compiled for the engineering all-hands
+Eng all-hands handout: extracts from the three latest incident write-ups
 ---
-Quarterly postmortem digest - extracts from INC-2560 and earlier reports
+Quarterly postmortem digest, INC-2560 and earlier
 ---
-Blameless review packet - assorted sections from recent incident write-ups
+Blameless review packet, assorted sections, compiled by the reliability team
 """)
 
 POSTMORTEM_PARAGRAPHS = _split(r"""
@@ -334,21 +334,21 @@ Turn the lessons learned into five short rules that a new on-call engineer can r
 """)
 
 SUPPORT_HEADERS = _split(r"""
-Support quality review - excerpts from recent email threads and tickets (batch 1)
+QA review batch 1: email thread and ticket excerpts (agent names removed)
 ---
-Ticket history excerpts selected for agent training - ticket numbers #88231 to #92550
+Agent training: ticket history #88231 through #92550, selected
 ---
-Thread excerpts for coaching session, Monday - mixed customer conversations
+Coaching session, Monday. Mixed customer threads, customer names shortened
 ---
-Support QA sample - extracts from several customer threads, names shortened
+Support QA sample, several threads, names shortened
 ---
-Customer conversation excerpts for the knowledge-base review, batch 2
+KB review batch 2: customer conversation excerpts
 ---
-Helpdesk transcript extracts compiled for the escalation review meeting
+Escalation review meeting: helpdesk transcript extracts
 ---
-Selected support threads for new-hire shadowing, personal details removed
+New-hire shadowing set: selected threads, personal details removed
 ---
-Support operations digest - excerpts from threads flagged for review
+Flagged threads digest from support ops, for review
 """)
 
 SUPPORT_PARAGRAPHS = _split(r"""
@@ -396,21 +396,21 @@ Rate the quality of the agent's replies on clarity and empathy and point out one
 """)
 
 DESIGN_HEADERS = _split(r"""
-Design review packet - excerpts from drafts under review, reviewers: Karim, Elise
+Design review packet, reviewers Karim and Elise: draft excerpts
 ---
-Architecture notes - selected sections from three design drafts, v0.4
+Architecture notes v0.4: three design drafts, selected sections
 ---
-Design doc excerpts - sections circulated before the Thursday review
+Design doc excerpts for Thursday's review (pre-read)
 ---
-Technical design review - mixed excerpts from current proposals
+Tech design review: mixed excerpts from current proposals
 ---
-Design review notes - extracts from proposals touching rate limits, retrieval and logging
+Design review pre-read: rate limits, retrieval and logging proposals
 ---
-RFC-style proposal bundle - key sections only, for the architecture group
+ADR bundle for the architecture group, key sections only
 ---
-Design excerpts for the platform review board - overview sections
+Platform review board pre-read: overview sections of recent designs
 ---
-Architecture decision log - extracts from recent proposals, for context before the next review
+Architecture decision log, recent entries, context for the next review
 """)
 
 DESIGN_PARAGRAPHS = _split(r"""
@@ -458,21 +458,21 @@ Which parts of this design relate to security, and which to reliability? Group t
 """)
 
 RESEARCH_HEADERS = _split(r"""
-User research digest - notes from several studies, round 2
+User research digest, round 2: notes from several studies
 ---
-Field and interview notes - mixed excerpts from recent studies
+Field and interview notes, recent studies, mixed excerpts
 ---
-Research summary - extracts from interviews, surveys and usability tests, Q3
+Q3 research summary: interview, survey and usability test extracts
 ---
-Synthesis notes - highlights pulled from recent sessions, names removed
+Synthesis notes from recent sessions (participant names removed)
 ---
-Usability research log - selected findings from the last four sessions
+Usability log: findings from the last four sessions
 ---
-Research highlights for the design team - mixed sources, short extracts
+Research highlights for the design team, short extracts, mixed sources
 ---
-Stakeholder and participant notes - shared excerpts for the planning workshop
+Planning workshop pre-read: stakeholder and participant notes
 ---
-Insights digest - extracts from interviews, diary entries and field visits
+Insights digest: interviews, diary entries and field visits
 """)
 
 RESEARCH_PARAGRAPHS = _split(r"""

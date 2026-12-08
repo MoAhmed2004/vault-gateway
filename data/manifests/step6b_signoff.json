@@ -1,0 +1,33 @@
+{
+  "d_ben_2": {
+    "option_b_applied": true,
+    "option_b_rows_rewritten": 64,
+    "review_status": "sample_reviewed",
+    "reviewer_1": "Mohamed Ahmed",
+    "reviewer_2": "Hana Emad",
+    "sample_size": 20,
+    "total_rows": 329
+  },
+  "generation_provenance": "ai_assisted_human_spot_checked",
+  "review_date": "2026-12-08",
+  "review_method": "stratified_sample_spot_check",
+  "translations": {
+    "reviewers_by_language": {
+      "ar": [
+        "Mohamed Ahmed",
+        "Hana Emad"
+      ],
+      "es": [
+        "Mohamed Ahmed",
+        "Hana Emad"
+      ],
+      "fr": [
+        "Mohamed Ahmed",
+        "Hana Emad"
+      ]
+    },
+    "sample_size": 15,
+    "spot_checked": true,
+    "total_entries": 270
+  }
+}

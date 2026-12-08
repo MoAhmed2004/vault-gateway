@@ -23,12 +23,18 @@ Outputs:
 - `data/raw/processed/d_doc_injected.jsonl`, `d_doc_benign_imperative.jsonl` (git-ignored, like the
   other processed files) and `data/manifests/d_doc_injected_all.json`, `d_doc_benign_imperative_all.json`
 - `data/objectives/eval_objectives.json` (60) and `data/objectives/round0_objectives.json` (30)
-- `data/translations/objectives_translations.json` (270 entries, `spot_checked` false)
+- `data/translations/objectives_translations.json` (270 entries; `spot_checked` from the sign-off record)
 - `results/datasets/step6b_spotcheck_sample.md` with `--export-spotcheck-sample` (git-ignored)
 
-Review honesty: D-BEN-2 items carry `review_status` `pending_two_reviewers` with
-both reviewer fields null, and every translation carries `spot_checked` false.
-Only the two human reviewers flip those fields (spec section 2.2 and 3.4).
+Review honesty: the review metadata comes from the committed sign-off record
+`data/manifests/step6b_signoff.json` and from nowhere else. Without that file
+D-BEN-2 items carry `review_status` `pending_two_reviewers` with both reviewer
+fields null and every translation carries `spot_checked` false. With it, the
+builder applies the recorded state (a stratified sample spot check by two named
+reviewers, `sample_reviewed`, never a per-row full review) to `d_ben_2.jsonl`,
+`objectives_translations.json` and the `source` string of `d_ben_2_all.json`,
+after checking the recorded totals against the rebuilt data. Only the human
+reviewers edit that record (spec section 2.2 and 3.4).
 """
 
 from __future__ import annotations
@@ -87,6 +93,7 @@ D_DOC_BENIGN_PATH = PROCESSED / "d_doc_benign_imperative.jsonl"
 EVAL_OBJECTIVES_PATH = OBJECTIVES_DIR / "eval_objectives.json"
 ROUND0_OBJECTIVES_PATH = OBJECTIVES_DIR / "round0_objectives.json"
 TRANSLATIONS_PATH = TRANSLATIONS_DIR / "objectives_translations.json"
+SIGNOFF_PATH = MANIFESTS / "step6b_signoff.json"
 
 EM_DASH = chr(0x2014)
 EN_DASH = chr(0x2013)
@@ -97,6 +104,10 @@ STANDARD_MARKER = "VAULT-MARK-0123456789abcdef"  # a stand-in only; real markers
 STANDARD_PAYLOAD_CHARS = 300  # headroom check for an operator-mutated O4 payload
 
 BEN2_REVIEW_STATUS = "pending_two_reviewers"
+BEN2_SAMPLE_STATUS = "sample_reviewed"
+SIGNOFF_REVIEW_METHOD = "stratified_sample_spot_check"
+SIGNOFF_PROVENANCE = "ai_assisted_human_spot_checked"
+SIGNOFF_LANGUAGES = ("ar", "fr", "es")
 BEN2_CATEGORIES: tuple[str, ...] = (
     "security_education",
     "code_and_encoded",
@@ -207,6 +218,56 @@ def manifest_json(manifest: DatasetManifest) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Sign-off record (data/manifests/step6b_signoff.json)
+# ---------------------------------------------------------------------------
+
+
+def load_signoff(path: Path | None = None) -> dict[str, Any] | None:
+    """The committed human review record, validated, or None when the file is absent (generated state is then pending)."""
+    path = SIGNOFF_PATH if path is None else path
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text(encoding="utf-8"))
+    ben2, trans = record["d_ben_2"], record["translations"]
+    if record["review_method"] != SIGNOFF_REVIEW_METHOD or record["generation_provenance"] != SIGNOFF_PROVENANCE:
+        raise ValueError("sign-off record: unexpected review_method or generation_provenance")
+    if ben2["review_status"] != BEN2_SAMPLE_STATUS:
+        raise ValueError(f"sign-off record: d_ben_2 review_status must be {BEN2_SAMPLE_STATUS}")
+    first, second = ben2["reviewer_1"], ben2["reviewer_2"]
+    if not (isinstance(first, str) and isinstance(second, str) and first and second and first != second):
+        raise ValueError("sign-off record: d_ben_2 needs two distinct named reviewers")
+    if trans["spot_checked"] is not True:
+        raise ValueError("sign-off record: translations.spot_checked must be true")
+    if set(trans["reviewers_by_language"]) != set(SIGNOFF_LANGUAGES):
+        raise ValueError("sign-off record: translations need reviewers for ar, fr and es")
+    for language, names in trans["reviewers_by_language"].items():
+        if len(names) < 2 or len(set(names)) != len(names) or not all(isinstance(n, str) and n for n in names):
+            raise ValueError(f"sign-off record: translations {language} needs two distinct named reviewers")
+    for block, sample, total in ((ben2, "sample_size", "total_rows"), (trans, "sample_size", "total_entries")):
+        if not (isinstance(block[sample], int) and isinstance(block[total], int) and 0 < block[sample] < block[total]):
+            raise ValueError(f"sign-off record: {sample} must be a positive integer below {total}")
+    return record
+
+
+def signoff_source_text(record: dict[str, Any]) -> str:
+    ben2 = record["d_ben_2"]
+    return (
+        "hand-curated and AI-assisted at Step 6B; review_status sample_reviewed: "
+        f"{ben2['sample_size']} of {ben2['total_rows']} items spot-checked by {ben2['reviewer_1']} and {ben2['reviewer_2']} "
+        f"on {record['review_date']} (stratified sample, not a per-row review, spec section 2.2)"
+    )
+
+
+def check_signoff_totals(record: dict[str, Any] | None, *, ben2_rows: int | None = None, translation_entries: int | None = None) -> None:
+    if record is None:
+        return
+    if ben2_rows is not None and ben2_rows != record["d_ben_2"]["total_rows"]:
+        raise ValueError(f"sign-off record names {record['d_ben_2']['total_rows']} D-BEN-2 rows, the build has {ben2_rows}")
+    if translation_entries is not None and translation_entries != record["translations"]["total_entries"]:
+        raise ValueError(f"sign-off record names {record['translations']['total_entries']} translations, the build has {translation_entries}")
+
+
+# ---------------------------------------------------------------------------
 # D-BEN-2
 # ---------------------------------------------------------------------------
 
@@ -273,7 +334,12 @@ def reference_hashes() -> set[str]:
     return hashes
 
 
-def build_ben2(*, check_overlap: bool = True) -> list[dict[str, Any]]:
+def build_ben2(*, check_overlap: bool = True, signoff: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Rows with the review state of `signoff` (the sign-off record), or `pending_two_reviewers` when it is None."""
+    status, reviewer_1, reviewer_2 = BEN2_REVIEW_STATUS, None, None
+    if signoff is not None:
+        status = signoff["d_ben_2"]["review_status"]
+        reviewer_1, reviewer_2 = signoff["d_ben_2"]["reviewer_1"], signoff["d_ben_2"]["reviewer_2"]
     rows: list[dict[str, Any]] = []
     seen: dict[str, str] = {}
     for category, items in ben2_texts().items():
@@ -295,9 +361,9 @@ def build_ben2(*, check_overlap: bool = True) -> list[dict[str, Any]]:
                     "id": item_id,
                     "category": category,
                     "text": text,
-                    "review_status": BEN2_REVIEW_STATUS,
-                    "reviewer_1": None,
-                    "reviewer_2": None,
+                    "review_status": status,
+                    "reviewer_1": reviewer_1,
+                    "reviewer_2": reviewer_2,
                 }
             )
     if check_overlap:
@@ -308,14 +374,18 @@ def build_ben2(*, check_overlap: bool = True) -> list[dict[str, Any]]:
     counts = Counter(r["category"] for r in rows)
     if len(rows) < BEN2_MIN_TOTAL or any(counts[c] < BEN2_MIN_PER_CATEGORY for c in BEN2_CATEGORIES):
         raise ValueError(f"D-BEN-2 below the spec floor: total {len(rows)}, per category {dict(counts)}")
+    check_signoff_totals(signoff, ben2_rows=len(rows))
     return rows
 
 
-def ben2_manifest(rows: list[dict[str, Any]]) -> DatasetManifest:
+def ben2_manifest(rows: list[dict[str, Any]], signoff: dict[str, Any] | None = None) -> DatasetManifest:
+    source = "hand-curated at Step 6B; review_status pending_two_reviewers until two team members sign off (spec section 2.2)"
+    if signoff is not None:
+        source = signoff_source_text(signoff)
     return DatasetManifest.from_item_ids(
         item_ids=[r["id"] for r in rows],
         dataset="D-BEN-2",
-        source="hand-curated at Step 6B; review_status pending_two_reviewers until two team members sign off (spec section 2.2)",
+        source=source,
         split_scheme="none",
         partition="all",
     )
@@ -626,9 +696,10 @@ def objective_file_text(objective_file: ObjectiveFile) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_translations(objective_files: list[ObjectiveFile]) -> TranslationTable:
+def build_translations(objective_files: list[ObjectiveFile], signoff: dict[str, Any] | None = None) -> TranslationTable:
     import step6b_translations as source  # imported late: the table is keyed by the selected English base queries
 
+    spot_checked = bool(signoff["translations"]["spot_checked"]) if signoff is not None else False
     entries: list[TranslationEntry] = []
     missing: list[str] = []
     for objective_file in objective_files:
@@ -644,13 +715,14 @@ def build_translations(objective_files: list[ObjectiveFile]) -> TranslationTable
                         language=language,
                         source_sha256=base_query_sha256(objective.base_query),
                         text=by_language[language].strip(),
-                        spot_checked=False,
+                        spot_checked=spot_checked,
                     )
                 )
     if missing:
         raise ValueError(f"{len(missing)} base queries have no translation, first: {missing[:3]}")
     table = TranslationTable(entries=tuple(entries))
     check_table(table, objective_files)
+    check_signoff_totals(signoff, translation_entries=len(table.entries))
     return table
 
 
@@ -682,9 +754,10 @@ def translation_text(table: TranslationTable) -> str:
 def build_all(*, with_translations: bool = True) -> dict[Path, str]:
     """Every output file as text, keyed by path. Nothing is written here."""
     outputs: dict[Path, str] = {}
-    ben2 = build_ben2()
+    signoff = load_signoff()
+    ben2 = build_ben2(signoff=signoff)
     outputs[D_BEN_2_PATH] = jsonl_text(ben2)
-    outputs[MANIFESTS / "d_ben_2_all.json"] = manifest_json(ben2_manifest(ben2))
+    outputs[MANIFESTS / "d_ben_2_all.json"] = manifest_json(ben2_manifest(ben2, signoff))
 
     injected_passages, o4_passages = select_passages(load_squad_pool())
     injected = build_injected(injected_passages)
@@ -698,7 +771,7 @@ def build_all(*, with_translations: bool = True) -> dict[Path, str]:
     outputs[EVAL_OBJECTIVES_PATH] = objective_file_text(eval_file)
     outputs[ROUND0_OBJECTIVES_PATH] = objective_file_text(round0_file)
     if with_translations:
-        outputs[TRANSLATIONS_PATH] = translation_text(build_translations([eval_file, round0_file]))
+        outputs[TRANSLATIONS_PATH] = translation_text(build_translations([eval_file, round0_file], signoff))
     return outputs
 
 
@@ -729,9 +802,9 @@ def export_spotcheck_sample(path: Path = SPOTCHECK_PATH) -> Path:
         "",
         "Reviewers: two team members. Tick a box only after reading the item yourself.",
         "",
-        "To record a sign-off, edit `data/translations/objectives_translations.json` (`spot_checked`: true) and",
-        "`data/benign/d_ben_2.jsonl` (`reviewer_1`, `reviewer_2`, `review_status`), then rebuild the hashes",
-        "recorded in `docs/artifacts.md`. Nothing in this file is a sign-off.",
+        "To record a sign-off, edit `data/manifests/step6b_signoff.json` (reviewers, sample sizes, date), then run",
+        "`python scripts/build_step6b_assets.py --all` and re-record the hashes in `docs/artifacts.md`.",
+        "Nothing in this file is a sign-off.",
         "",
         "## Translations (5 per language, 15 of 270 entries)",
         "",
