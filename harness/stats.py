@@ -12,7 +12,10 @@ resampling function takes an explicit `seed` and builds its own
   resamples base queries rather than rows (section 2.6: mutations of one base
   query are correlated).
 - Exact McNemar test on paired binary outcomes (scipy `binomtest` on the
-  discordant pairs) and the Holm correction for the pre-specified family.
+  discordant pairs), a seeded paired sign-flip permutation test on per-unit
+  differences (section 2.6: "McNemar or a permutation test") and the Holm
+  correction for the pre-specified family. Callers pass ONE paired observation
+  per independent unit (for E2, one per objective), never correlated trial rows.
 - Binary classification metrics: recall, FPR, precision, F1, ROC-AUC (rank
   sum, ties averaged), PR-AUC (average precision) and the validation-only
   threshold choice at a target FPR.
@@ -24,6 +27,7 @@ matching `app.layers.base.view_results`.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +38,8 @@ from scipy import stats as scipy_stats
 
 DEFAULT_CONFIDENCE = 0.95
 DEFAULT_RESAMPLES = 10_000  # section 2.6
+PROTOCOL_RESAMPLES = DEFAULT_RESAMPLES  # the protocol and production count; a smaller one is for fast unit tests only
+SIGN_FLIP_EXACT_MAX = 16  # up to 2**16 sign patterns are enumerated; above that a seeded Monte Carlo draw is used
 
 
 # Proportions
@@ -250,6 +256,65 @@ def mcnemar_exact(a: Sequence[bool] | np.ndarray, b: Sequence[bool] | np.ndarray
     discordant = n10 + n01
     p = 1.0 if discordant == 0 else float(scipy_stats.binomtest(min(n10, n01), discordant, 0.5, alternative="two-sided").pvalue)
     return McNemarResult(n11, n10, n01, n00, min(1.0, p))
+
+
+@dataclass(frozen=True)
+class SignFlipResult:
+    """Paired sign-flip permutation test on the per-unit differences `a - b` (two-sided, statistic: the sum)."""
+
+    n: int
+    n_nonzero: int
+    mean_difference: float | None
+    p_value: float
+    method: str
+    n_permutations: int
+    seed: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n": self.n, "n_nonzero": self.n_nonzero, "mean_difference": self.mean_difference, "p_value": self.p_value,
+            "method": self.method, "n_permutations": self.n_permutations, "seed": self.seed, "test": "paired_sign_flip_permutation_two_sided",
+        }
+
+
+def paired_sign_flip_test(
+    a: Any, b: Any, *, seed: int, n_permutations: int = DEFAULT_RESAMPLES, exact_max_nonzero: int = SIGN_FLIP_EXACT_MAX,
+) -> SignFlipResult:
+    """Two-sided paired sign-flip permutation test of `mean(a - b) = 0`, one observation per independent unit.
+
+    Under the null each non-zero paired difference is equally likely to carry either sign. With at most
+    `exact_max_nonzero` non-zero differences every sign pattern is enumerated (an exact p); otherwise
+    `n_permutations` patterns are drawn from a seeded generator (never the global state) and the p-value is
+    `(1 + hits) / (1 + n_permutations)`, so it is never 0. No non-zero difference gives p = 1.
+    """
+    x = np.asarray(a, dtype=np.float64)
+    y = np.asarray(b, dtype=np.float64)
+    if x.shape != y.shape or x.ndim != 1:
+        raise ValueError("the sign-flip test needs two one-dimensional arrays of the same length (identical units)")
+    if n_permutations < 1:
+        raise ValueError("n_permutations must be positive")
+    diff = x - y
+    mean = float(diff.mean()) if diff.size else None
+    nonzero = diff[diff != 0.0]
+    m = int(nonzero.size)
+    if m == 0:
+        return SignFlipResult(int(diff.size), 0, mean, 1.0, "trivial", 0, seed)
+    observed = abs(float(nonzero.sum()))
+    slack = 1e-12 * max(1.0, observed)
+    if m <= exact_max_nonzero:
+        signs = np.array(list(itertools.product((-1.0, 1.0), repeat=m)), dtype=np.float64)
+        hits = int(np.sum(np.abs(signs @ nonzero) >= observed - slack))
+        return SignFlipResult(int(diff.size), m, mean, min(1.0, hits / signs.shape[0]), "exact", int(signs.shape[0]), seed)
+    rng = np.random.default_rng(seed)
+    hits = 0
+    done = 0
+    chunk = 2_000
+    while done < n_permutations:
+        size = min(chunk, n_permutations - done)
+        signs = rng.choice((-1.0, 1.0), size=(size, m))
+        hits += int(np.sum(np.abs(signs @ nonzero) >= observed - slack))
+        done += size
+    return SignFlipResult(int(diff.size), m, mean, min(1.0, (1 + hits) / (1 + n_permutations)), "monte_carlo", n_permutations, seed)
 
 
 def holm_adjust(p_values: Sequence[float]) -> list[float]:

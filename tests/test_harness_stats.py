@@ -155,6 +155,44 @@ def test_mcnemar_without_discordant_pairs_is_one_and_validates_shapes():
         stats.mcnemar_exact([True], [True, False])
 
 
+def test_sign_flip_is_exact_for_few_nonzero_differences():
+    # five positive differences: only the all-plus and all-minus patterns reach |sum| = 5, so p = 2 / 32
+    result = stats.paired_sign_flip_test([1, 1, 1, 1, 1, 0], [0, 0, 0, 0, 0, 0], seed=1)
+    assert result.method == "exact" and result.n == 6 and result.n_nonzero == 5 and result.n_permutations == 32
+    assert result.p_value == pytest.approx(2 / 32) and result.mean_difference == pytest.approx(5 / 6)
+    # a balanced pair of differences cannot reject: every pattern reaches |sum| >= 0
+    assert stats.paired_sign_flip_test([1, 0], [0, 1], seed=1).p_value == 1.0
+    assert stats.paired_sign_flip_test([1, 1], [0, 0], seed=1).p_value == pytest.approx(0.5)
+
+
+def test_sign_flip_with_no_difference_gives_p_one_and_checks_its_input():
+    result = stats.paired_sign_flip_test([1.0, 0.0, 1.0], [1.0, 0.0, 1.0], seed=1)
+    assert result.p_value == 1.0 and result.method == "trivial" and result.n_nonzero == 0
+    assert stats.paired_sign_flip_test([], [], seed=1).p_value == 1.0
+    with pytest.raises(ValueError, match="same length"):
+        stats.paired_sign_flip_test([1, 0], [1], seed=1)
+    with pytest.raises(ValueError, match="n_permutations"):
+        stats.paired_sign_flip_test([1], [0], seed=1, n_permutations=0)
+
+
+def test_sign_flip_monte_carlo_is_seeded_and_never_touches_the_global_rng():
+    a, b = np.ones(40), np.zeros(40)
+    np.random.seed(123)
+    before = np.random.get_state()[1].copy()
+    first = stats.paired_sign_flip_test(a, b, seed=9, n_permutations=500)
+    assert np.array_equal(np.random.get_state()[1], before)
+    assert first.method == "monte_carlo" and first.n_permutations == 500 and first.p_value == pytest.approx(1 / 501)  # never exactly 0
+    assert first == stats.paired_sign_flip_test(a, b, seed=9, n_permutations=500)
+    noisy = np.array([1.0, 0.0] * 20)
+    mixed = stats.paired_sign_flip_test(noisy, np.zeros(40), seed=9, n_permutations=500)
+    assert mixed.method == "monte_carlo" and 0.0 < mixed.p_value < 0.01  # 20 of 40 differences are +1
+    assert stats.paired_sign_flip_test(np.array([1.0, -1.0] * 20), np.zeros(40), seed=9, n_permutations=500).p_value > 0.5
+
+
+def test_protocol_resamples_is_the_section_2_6_default():
+    assert stats.PROTOCOL_RESAMPLES == stats.DEFAULT_RESAMPLES == 10_000
+
+
 def test_holm_matches_statsmodels_and_is_monotone():
     from statsmodels.stats.multitest import multipletests
 

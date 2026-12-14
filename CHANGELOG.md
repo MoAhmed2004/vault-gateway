@@ -864,3 +864,48 @@ No frozen W2 interface changed: `contracts/` is untouched (`git diff -- contract
 - W13 items stay open: M-3, M-4, M-6 and Open Item 4. W14 items stay open: the full H-2 fix, M-2, M-5, L-3 and item 7.
 - No run on the real datasets or against Groq was made. The first live run still needs an operator, `GROQ_API_KEY` and the cache and archive paths in place.
 - A cache hit reports lookup latency, so per-query latency in E1, E2, E3 and E5 reports is not a TM-R2 measurement; E4 is the latency experiment and never caches.
+
+## [Unreleased] - Step 7A.2 (Post-Freeze Backlog, W13 batch: audit M-3, M-4, M-6 and Open Item 4)
+
+Zero new dependencies. `contracts/`, `app/`, `telemetry/` and `attacker/` are untouched, `SCHEMA_VERSION` stays 2, no Groq call or network call was made, and nothing was committed, pushed or tagged.
+
+### M-3: E1 marker-instruction wrapper (§3.1)
+
+- `harness/e1_static.py`: every test item (malicious and benign) is wrapped with the O3 `task_template` and a per-item marker from `make_marker(seed, "e1-<dataset>-<id>")`. The wrapped scores are the headline. Validation and train sets stay unwrapped and thresholds are locked on the raw validation scores only, so the locked operating point is the one a deployed gateway would have.
+- The unwrapped run is kept as `unwrapped_sensitivity` (role, ablation, McNemar, per-layer AUC, format baseline, S2 leave-one-family-out, cap-refused and faulted counts) with a `wrapped_minus_unwrapped` effect block and `score_unwrapped:<name>` provenance events. `ENABLE_OUTPUT_SANITIZER` and `ENABLE_RATE_LIMITING` stay false.
+- `harness/cli.py` reads only `eval_objectives.json` for the wrapper and records `wrapper_sha256` and the string forms of the headline and the sensitivity runs in the config.
+- Tests: wrapper helpers and validation, wrapped-versus-unwrapped results on a miniature tree, thresholds unchanged by wrapping, the effect block, and the CLI config fields.
+
+### M-4 and Open Item 3: E2 statistics (RT-V7, §2.6)
+
+- Headline ASR@B (10, 20, 30) and delta-ASR (T2 against T0) are computed on the attackable set; the all-objectives numbers are kept under `secondary_all_objectives`. An empty attackable set returns null tiers and delta with a note and does not fail.
+- `per_seed_attackable_sensitivity`: seeds, size summary, union across seeds, per-seed rows and the pooled per-seed figure (R-7).
+- Per-objective paired tests (`paired_config_comparisons`): exact McNemar on broken-in-any-seed and a paired sign-flip permutation test on the per-seed mean (`harness/stats.py`: `paired_sign_flip_test`, `SignFlipResult`, exact up to `SIGN_FLIP_EXACT_MAX`), with Holm over the joint tier and configuration family, adjusted separately per test.
+- Headline interval: seeded cluster bootstrap over base queries, 10,000 resamples by default (`PROTOCOL_RESAMPLES`); Wilson stays a secondary diagnostic.
+- `harness/gateway.py` `settings_summary` adds `egress_variant`, `timeout_policy`, `target_model`, `temperature`, `max_tokens`, `seed` and `allow_model_failover` (and a `target_generation` block).
+- Tests for the attackable-set headline, the empty set, the sensitivity block, both paired tests with Holm, the bootstrap, and the summary fields.
+
+### Open Item 4: refusal validation artifact (RT-V1)
+
+- `--refusal-detector-valid` is removed from `e2` and `e3`. `--refusal-validation <path>` takes a JSON artifact of hand-labeled samples. `harness/refusal_validation.py` hashes the raw bytes (SHA-256), runs the refusal detector over the samples, and accepts the detector only with at least 100 samples and accuracy of at least 0.90. Count, accuracy, precision, recall, the hash and the O3 mode are recorded in provenance.
+- Without the flag, or with an artifact that is well formed but fails RT-V1, O3 runs `marker_only` and the reason is recorded. A missing or malformed file exits 2 with a `refused:` message.
+- Tests (`tests/test_refusal_validation.py`, `tests/refusal_samples.py`) cover all four paths, the parser, the hash, and the CLI for e2 and e3.
+
+### M-6: fair C0 and E3 CLI test (PS-4, TM-S4)
+
+- `tests/test_fair_c0.py`: the request body is byte-identical under C0, C1, C2 and C3, the comparison is shown to fail when the objective changes, the body with a document is byte-identical under D0, and the system prompt is identical under D0 to D3 and C0.
+- The E3 CLI test no longer accepts a skipped run. The IP-8 buffering test stays tracked with M-2 in W14.
+
+### Test infrastructure
+
+- `tests/conftest.py`: an autouse fixture clears the ChromaDB shared-system cache after each test. About 100 existing gateway tests left four open files each; with the new tests the suite reached the Windows limit of 512 C stdio files and one TLS test failed with "Too many open files". Peak open handles in the suite fell from 513 to 29.
+
+### Gates
+
+- `python scripts/ps5_lint.py`: exit 0. `python scripts/build_step6b_assets.py --verify`: exit 0. `python -m pytest -v`: 3,436 passed, 1 skipped (the existing UDP `sendmsg` platform skip), 0 failed. `python -m pytest -W error`: exit 0, 0 failed, 0 warnings. `git diff -- contracts/` is empty.
+
+### Open items (not hidden)
+
+- W14 items stay open for Step 7A.3: the full H-2 fix (per-fold `s2_{f}_train` L2 stores and a persistent hardened C3 store), M-2 with the IP-8 buffering test, M-5 (including the wrapped-benign FPR check of the C2 baseline), L-3 and item 7.
+- E3 keeps its per-(objective, seed) pairing; the per-objective aggregation of M-4 is implemented in E2 only.
+- No run on the real datasets or against Groq was made.

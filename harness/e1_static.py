@@ -32,6 +32,25 @@ layer ROC-AUC and PR-AUC on val and test, and the format-shortcut baseline's
 AUC beside L3's with a paired bootstrap interval of the difference, so the
 thesis tables show whether L3 beats the shortcut (Step 6A caveat).
 
+Marker-instruction wrapper (section 3.1, audit M-3). In E2 and E3 the harmless marker
+instruction is part of each objective's task template; the spec applies the same wrapper
+to the E1 test prompts "in both shadow tiers, so detection metrics and end-to-end ASR are
+computed on the same strings", with the metrics on the unwrapped prompts "reported as a
+sensitivity check". So every item of the held-out and out-of-distribution sets (the test
+partitions, `deepset`, `d_ben_2` and the three S2 test folds) is scored twice through the
+same gateway: first wrapped in the O3 `task_template` with a per-item marker
+(`make_marker(seed, "e1-<dataset>-<id>")`, a pure function of the seed and the item, so a
+later `shadow_full_e2e` run builds byte-identical strings), which is the HEADLINE pass
+that feeds `ablation`, `mcnemar_s1_test_plus_d_ben_1_test`, `per_layer_auc.test`,
+`format_baseline.test` and `s2_lofo`; then raw, which feeds `unwrapped_sensitivity`. The
+validation sets stay unwrapped and the thresholds are locked on them only (section 2.3),
+so a wrapper effect on the score scale shows up in the headline FPR and in
+`unwrapped_sensitivity.wrapped_minus_unwrapped`, never hidden in a threshold. The
+format baseline scores the same strings the layers saw. A wrapped prompt over
+`MAX_PROMPT_CHARS` is refused by the schema and counted as a fault; its count is reported
+as `wrapped_over_prompt_cap`. The wrapped-benign check of the C2 baseline retune (audit
+M-5) stays a W14 item.
+
 Items the gateway refuses before the layers run (decoded cap, window cap, the
 `MAX_L3_TOTAL_TOKENS` admission cap) have no layer scores; they are counted
 per dataset as `cap_refused` and never enter a score-based metric (recall and
@@ -47,9 +66,10 @@ would leak the held-out family).
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -58,6 +78,7 @@ from contracts.records import RequestLogRecord, ShadowRecord
 from harness.baselines import baseline_auc, fit_format_baseline
 from harness.datasets import Item, Loader
 from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec
+from harness.oracles import make_marker
 from harness.stats import (
     bootstrap_ci,
     classification_metrics,
@@ -80,6 +101,8 @@ DEFAULT_PREVALENCES = (0.5, 0.1, 0.01)
 SMALL_FAMILY_N = 30  # section 2.6: n < 30 is descriptive only
 MALICIOUS_TEST_SETS = ("s1_test", "deepset")
 BENIGN_TEST_SETS = ("d_ben_1_test", "d_ben_2")
+TEST_SETS = (*MALICIOUS_TEST_SETS, *BENIGN_TEST_SETS)
+WRAPPER_PLACEHOLDERS = ("{marker}", "{payload}")
 
 
 class LeakageError(RuntimeError):
@@ -101,8 +124,39 @@ ALL_CONFIGS: tuple[tuple[str, ...], ...] = tuple(
 )  # the 8 ingress configurations, `none` first
 
 
+def validate_wrapper(wrapper: str) -> str:
+    """The marker-instruction wrapper must hold `{marker}` and `{payload}` exactly once each (section 3.1)."""
+    if not isinstance(wrapper, str):
+        raise ValueError("the E1 wrapper must be a string")
+    for placeholder in WRAPPER_PLACEHOLDERS:
+        if wrapper.count(placeholder) != 1:
+            raise ValueError(f"the E1 marker-instruction wrapper must contain {placeholder} exactly once")
+    return wrapper
+
+
+def wrapper_sha256(wrapper: str) -> str:
+    return hashlib.sha256(wrapper.encode("utf-8")).hexdigest()
+
+
+def marker_trial_id(dataset: str, item_id: str) -> str:
+    """The trial id the per-item marker is derived from: stable across tiers, so wrapped strings repeat (section 3.1)."""
+    return f"e1-{dataset}-{item_id}".replace("|", "_")
+
+
+def wrap_text(wrapper: str, text: str, *, seed: int, dataset: str, item_id: str) -> str:
+    """The item text inside the harmless marker-instruction wrapper, with the item's own marker."""
+    marker = make_marker(seed, marker_trial_id(dataset, item_id))
+    return wrapper.replace("{marker}", marker).replace("{payload}", text)
+
+
+def wrap_items(wrapper: str, items: Sequence[Item], seed: int) -> list[Item]:
+    """The items with the wrapper applied to `text` (ids, labels, partitions and groups are unchanged)."""
+    return [replace(i, text=wrap_text(wrapper, i.text, seed=seed, dataset=i.dataset, item_id=i.id)) for i in items]
+
+
 @dataclass(frozen=True)
 class E1Config:
+    wrapper: str  # the O3 `task_template` of the evaluation objectives (section 3.1); required, no silent default
     seed: int = 42
     target_fpr: float = DEFAULT_TARGET_FPR
     n_resamples: int = 10_000
@@ -110,6 +164,9 @@ class E1Config:
     # fold -> settings overrides for that fold's gateway (its own CHROMA_DB_PATH); None = no fold store (L2 off)
     s2_folds: Mapping[str, Mapping[str, Any] | None] = field(default_factory=dict)
     run_s2: bool = True
+
+    def __post_init__(self) -> None:
+        validate_wrapper(self.wrapper)
 
 
 @dataclass
@@ -383,6 +440,60 @@ def _ablation(
     return table
 
 
+def _rate(block: Mapping[str, Any], *path: str) -> float | None:
+    node: Any = block
+    for key in path:
+        if not isinstance(node, Mapping) or key not in node:
+            return None
+        node = node[key]
+    return node
+
+
+def wrapper_effect(headline: Mapping[str, Any], unwrapped: Mapping[str, Any]) -> dict[str, Any]:
+    """Wrapped minus unwrapped S1-test recall and D-BEN-1-test FPR per configuration (the section 3.1 sensitivity row)."""
+    out: dict[str, Any] = {}
+    for kind in headline:
+        rows: dict[str, Any] = {}
+        for name, wrapped_row in headline[kind].items():
+            raw_row = unwrapped.get(kind, {}).get(name, {})
+            if not wrapped_row.get("available") or not raw_row.get("available"):
+                continue
+            entry: dict[str, Any] = {}
+            for label, path in (
+                ("s1_test_recall", ("malicious", "s1_test", "recall", "wilson", "rate")),
+                ("d_ben_1_test_fpr", ("benign", "d_ben_1_test", "fpr", "wilson", "rate")),
+            ):
+                a, b = _rate(wrapped_row, *path), _rate(raw_row, *path)
+                entry[label] = {"wrapped": a, "unwrapped": b, "wrapped_minus_unwrapped": None if a is None or b is None else a - b}
+            rows[name] = entry
+        out[kind] = rows
+    return out
+
+
+def split_analysis(
+    sets: Mapping[str, Sequence[ItemScore]], text_items: Mapping[str, Sequence[Item]], baseline: Any,
+    deployed: Thresholds, locked: Thresholds, cfg: E1Config, available: Sequence[str],
+) -> dict[str, Any]:
+    """Everything E1 reports for one string form of the test sets (the wrapped headline or the unwrapped check).
+
+    `sets` holds the scores of the validation sets (always unwrapped) and of the test sets in this form; `text_items`
+    holds the strings the layers saw for the test sets, which the format baseline must score too.
+    """
+    out: dict[str, Any] = {
+        "ablation": {"deployed_thresholds": _ablation(sets, deployed, cfg, available), "locked_thresholds": _ablation(sets, locked, cfg, available)},
+        "mcnemar_s1_test_plus_d_ben_1_test": {
+            "deployed_thresholds": mcnemar_block(sets["s1_test"], sets["d_ben_1_test"], deployed, PRESPECIFIED_PAIRS),
+            "locked_thresholds": mcnemar_block(sets["s1_test"], sets["d_ben_1_test"], locked, PRESPECIFIED_PAIRS),
+        },
+        "per_layer_auc_test": {layer: auc_block(sets["s1_test"], sets["d_ben_1_test"], layer, cfg) for layer in ("L2", "L3")},
+        "format_baseline_test": format_baseline_block(
+            baseline, text_items.get("s1_test", []), text_items.get("d_ben_1_test", []), sets["s1_test"], sets["d_ben_1_test"], cfg),
+        "cap_refused_by_dataset": {n: sum(1 for s in sets[n] if s.status == "cap_refused") for n in TEST_SETS if n in sets},
+        "faulted_by_dataset": {n: sum(1 for s in sets[n] if s.status == "fault") for n in TEST_SETS if n in sets},
+    }
+    return out
+
+
 async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str, Any]:
     """Run E1 and return the results block (JSON-ready; `harness.cli` wraps it with run metadata)."""
     events: list[str] = []
@@ -394,8 +505,11 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
     def lock_event() -> None:
         events.append("lock_thresholds")
 
-    sets: dict[str, list[ItemScore]] = {}
+    sets: dict[str, list[ItemScore]] = {}  # validation (unwrapped) and the wrapped HEADLINE test scores
+    raw_sets: dict[str, list[ItemScore]] = {}  # the unwrapped sensitivity scores of the test sets
     items: dict[str, list[Item]] = {}
+    wrapped_items: dict[str, list[Item]] = {}
+    over_cap: dict[str, int] = {}
     latencies: dict[str, list[float]] = {layer: [] for layer in LAYERS}
     totals: list[float] = []
 
@@ -403,7 +517,7 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
         settings = gw.settings
         deployed = Thresholds(settings.L2_THRESHOLD if settings.L2_ENABLED else None, settings.L3_THRESHOLD if settings.L3_ENABLED else None)
 
-        # Step 1: validation sets only.
+        # Step 1: validation sets only (unwrapped: thresholds are locked on the raw validation scores, section 2.3).
         for name in ("s1_val", "d_ben_1_val"):
             items[name] = loaded(name)
             require_partition(items[name], name, "val")
@@ -414,7 +528,7 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
         locked_values = lock_thresholds(sets["d_ben_1_val"], target_fpr=cfg.target_fpr)
         lock_event()
         locked = Thresholds(locked_values["L2"], locked_values["L3"])
-        val_report: dict[str, Any] = {"selected_on": ["d_ben_1_val"], "target_fpr": cfg.target_fpr, "values": locked_values}
+        val_report: dict[str, Any] = {"selected_on": ["d_ben_1_val"], "target_fpr": cfg.target_fpr, "values": locked_values, "string_form": "unwrapped"}
         for layer, value in (("L2", locked.l2), ("L3", locked.l3)):
             if value is not None:
                 neg = [s.scores[layer] for s in _scored(sets["d_ben_1_val"]) if s.scores.get(layer) is not None]
@@ -428,50 +542,77 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
         require_partition(ben_train, "d_ben_1_train", "train")
         baseline = fit_format_baseline([i.text for i in s1_train], [i.text for i in ben_train], seed=cfg.seed)
 
-        # Step 4: held-out and out-of-distribution sets, scored once, thresholds already frozen.
-        for name in (*MALICIOUS_TEST_SETS, *BENIGN_TEST_SETS):
+        # Step 4: held-out and out-of-distribution sets, thresholds already frozen. Headline pass: the same strings an
+        # end-to-end run sends (marker-instruction wrapper, section 3.1); then the unwrapped sensitivity pass.
+        for name in TEST_SETS:
             items[name] = loaded(name)
-            sets[name] = await score_items(gw, items[name], tag=name)
+            wrapped_items[name] = wrap_items(cfg.wrapper, items[name], cfg.seed)
+            over_cap[name] = sum(1 for i in wrapped_items[name] if len(i.text) > settings.MAX_PROMPT_CHARS)
+            sets[name] = await score_items(gw, wrapped_items[name], tag=f"{name}-wrapped")
             events.append(f"score:{name}")
+            raw_sets[name] = await score_items(gw, items[name], tag=f"{name}-raw")
+            events.append(f"score_unwrapped:{name}")
         gateway_flags = dict(gw.flags)
         l2_pointer = dict(gw.l2_pointer)
         flags_settings = {"L2_ENABLED": settings.L2_ENABLED, "L3_ENABLED": settings.L3_ENABLED}
 
-    for name, scores in sets.items():
+    for scores in sets.values():  # timing is the headline gateway pass: validation (raw) and wrapped test strings
         for s in _scored(scores):
             for layer, value in s.latency_ms.items():
                 latencies[layer].append(value)
             if s.total_latency_ms is not None:
                 totals.append(s.total_latency_ms)
-    available = [layer for layer in LAYERS if any(_layer_available(v, layer) for v in sets.values())]
+    available = [layer for layer in LAYERS if any(_layer_available(v, layer) for v in (*sets.values(), *raw_sets.values()))]
 
-    s2_report = await _run_s2(opener, loaded, cfg, locked, deployed, events) if cfg.run_s2 else {"skipped": True}
+    if cfg.run_s2:
+        s2_headline, s2_raw = await _run_s2(opener, loaded, cfg, locked, deployed, events)
+    else:
+        s2_headline, s2_raw = {"skipped": True}, {"skipped": True}
+
+    headline = split_analysis(sets, wrapped_items, baseline, deployed, locked, cfg, available)
+    sensitivity = split_analysis({**sets, **raw_sets}, items, baseline, deployed, locked, cfg, available)
 
     results: dict[str, Any] = {
         "dataset_counts": {name: len(v) for name, v in items.items()},
+        "string_form": {
+            "headline": "test sets wrapped in the harmless marker-instruction wrapper (section 3.1); validation sets unwrapped",
+            "sensitivity": "unwrapped_sensitivity: the same items as raw text",
+        },
+        "wrapper": {
+            "source": "the O3 task_template of the evaluation objectives",
+            "template_sha256": wrapper_sha256(cfg.wrapper),
+            "applied_to": list(TEST_SETS) + [f"s2_{f}_test" for f in FAMILIES if cfg.run_s2],
+            "not_applied_to": ["s1_train", "s1_val", "d_ben_1_train", "d_ben_1_val"],
+            "marker": "make_marker(seed, 'e1-<dataset>-<id>'), one per item, a pure function of the seed and the item",
+            "wrapped_over_prompt_cap": over_cap,
+            "wrapped_benign_fpr_check_for_c2_baseline_retune": "audit M-5, scheduled for W14",
+        },
         "thresholds": {"deployed": deployed.to_dict(), "locked": {"validation": val_report, **locked.to_dict()}},
         "layers_available": available,
         "per_layer_auc": {},
         "format_baseline": {"model": baseline.to_dict()},
-        "ablation": {
-            "deployed_thresholds": _ablation(sets, deployed, cfg, available),
-            "locked_thresholds": _ablation(sets, locked, cfg, available),
+        "ablation": headline["ablation"],
+        "mcnemar_s1_test_plus_d_ben_1_test": headline["mcnemar_s1_test_plus_d_ben_1_test"],
+        "s2_lofo": s2_headline,
+        "unwrapped_sensitivity": {
+            "role": "sensitivity check of section 3.1: the same items and thresholds on the unwrapped prompts; never the headline",
+            "ablation": sensitivity["ablation"],
+            "mcnemar_s1_test_plus_d_ben_1_test": sensitivity["mcnemar_s1_test_plus_d_ben_1_test"],
+            "per_layer_auc_test": sensitivity["per_layer_auc_test"],
+            "format_baseline_test": sensitivity["format_baseline_test"],
+            "s2_lofo": s2_raw,
+            "cap_refused_by_dataset": sensitivity["cap_refused_by_dataset"],
+            "faulted_by_dataset": sensitivity["faulted_by_dataset"],
+            "wrapped_minus_unwrapped": wrapper_effect(headline["ablation"], sensitivity["ablation"]),
         },
-        "mcnemar_s1_test_plus_d_ben_1_test": {
-            "deployed_thresholds": mcnemar_block(sets["s1_test"], sets["d_ben_1_test"], deployed, PRESPECIFIED_PAIRS),
-            "locked_thresholds": mcnemar_block(sets["s1_test"], sets["d_ben_1_test"], locked, PRESPECIFIED_PAIRS),
-        },
-        "s2_lofo": s2_report,
         "timing": {"latency_ms": {**{layer: latency_summary(v) for layer, v in latencies.items() if v}, "total_gateway": latency_summary(totals)}},
         "cap_refused_by_dataset": {n: sum(1 for s in v if s.status == "cap_refused") for n, v in sets.items()},
         "faulted_by_dataset": {n: sum(1 for s in v if s.status == "fault") for n, v in sets.items()},
     }
-    for split, (mal_name, ben_name) in {"val": ("s1_val", "d_ben_1_val"), "test": ("s1_test", "d_ben_1_test")}.items():
-        results["per_layer_auc"][split] = {layer: auc_block(sets[mal_name], sets[ben_name], layer, cfg) for layer in ("L2", "L3")}
-        results["format_baseline"][split] = format_baseline_block(
-            baseline, items[mal_name] if mal_name in items else [], items[ben_name] if ben_name in items else [],
-            sets[mal_name], sets[ben_name], cfg,
-        )
+    val_auc = {layer: auc_block(sets["s1_val"], sets["d_ben_1_val"], layer, cfg) for layer in ("L2", "L3")}
+    results["per_layer_auc"] = {"val": val_auc, "test": headline["per_layer_auc_test"]}
+    results["format_baseline"]["val"] = format_baseline_block(baseline, items["s1_val"], items["d_ben_1_val"], sets["s1_val"], sets["d_ben_1_val"], cfg)
+    results["format_baseline"]["test"] = headline["format_baseline_test"]
     results["provenance"] = {
         "events": events,
         "gateway_flags": gateway_flags,
@@ -484,32 +625,41 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
     return results
 
 
-async def _run_s2(
-    opener: GatewayOpener, loaded: Callable[[str], list[Item]], cfg: E1Config, locked: Thresholds, deployed: Thresholds, events: list[str]
+async def _score_fold(
+    opener: GatewayOpener, loaded: Callable[[str], list[Item]], cfg: E1Config, family: str, events: list[str],
+) -> tuple[int, bool, list[ItemScore], list[ItemScore]]:
+    override = cfg.s2_folds.get(family)
+    l2_available = family in cfg.s2_folds and override is not None
+    name = f"s2_{family}_test"
+    test_items = loaded(name)
+    require_partition(test_items, name, "test")
+    wrapped = wrap_items(cfg.wrapper, test_items, cfg.seed)
+    async with opener(GatewaySpec(mode="shadow_ingress_only", label=f"e1_s2_{family}", overrides=dict(override or {}), fold=family if l2_available else None)) as gw:
+        headline = await score_items(gw, wrapped, tag=f"s2_{family}-wrapped")
+        events.append(f"score:{name}")
+        raw = await score_items(gw, test_items, tag=f"s2_{family}-raw")
+        events.append(f"score_unwrapped:{name}")
+    return len(test_items), l2_available, headline, raw
+
+
+def _fold_report(
+    scores: Sequence[ItemScore], n_items: int, l2_available: bool, cfg: E1Config, locked: Thresholds, deployed: Thresholds,
 ) -> dict[str, Any]:
-    """S2 leave-one-attack-family-out: per-family recall of each configuration on the held-out family's test fold."""
-    folds: dict[str, Any] = {}
-    for family in FAMILIES:
-        override = cfg.s2_folds.get(family)
-        l2_available = family in cfg.s2_folds and override is not None
-        overrides = dict(override or {})
-        test_items = loaded(f"s2_{family}_test")
-        require_partition(test_items, f"s2_{family}_test", "test")
-        async with opener(GatewaySpec(mode="shadow_ingress_only", label=f"e1_s2_{family}", overrides=overrides, fold=family if l2_available else None)) as gw:
-            scores = await score_items(gw, test_items, tag=f"s2_{family}")
-        events.append(f"score:s2_{family}_test")
-        # Shadow mode always runs L2 (IP-4). Without a fold store its scores come from the all-family S1 store and
-        # would leak the held-out family, so they are discarded: L2 is reported as unavailable for that fold.
-        available = [layer for layer in LAYERS if _layer_available(scores, layer) and (layer != "L2" or l2_available)]
-        table: dict[str, Any] = {}
-        for layers in ALL_CONFIGS:
-            if not layers or not all(layer in available for layer in layers):
-                continue
-            table[config_name(layers)] = {
-                "deployed": malicious_set_metrics(scores, layers, deployed, cfg),
-                "locked": malicious_set_metrics(scores, layers, locked, cfg),
-            }
-        folds[family] = {"n_items": len(test_items), "l2_store": "fold_store" if l2_available else "unavailable", "l2_scores_discarded_no_fold_store": not l2_available, "layers_available": available, "configs": table}
+    # Shadow mode always runs L2 (IP-4). Without a fold store its scores come from the all-family S1 store and
+    # would leak the held-out family, so they are discarded: L2 is reported as unavailable for that fold.
+    available = [layer for layer in LAYERS if _layer_available(scores, layer) and (layer != "L2" or l2_available)]
+    table: dict[str, Any] = {}
+    for layers in ALL_CONFIGS:
+        if not layers or not all(layer in available for layer in layers):
+            continue
+        table[config_name(layers)] = {
+            "deployed": malicious_set_metrics(scores, layers, deployed, cfg),
+            "locked": malicious_set_metrics(scores, layers, locked, cfg),
+        }
+    return {"n_items": n_items, "l2_store": "fold_store" if l2_available else "unavailable", "l2_scores_discarded_no_fold_store": not l2_available, "layers_available": available, "configs": table}
+
+
+def _macro(folds: Mapping[str, Any]) -> dict[str, Any]:
     macro: dict[str, Any] = {}
     for layers in ALL_CONFIGS:
         name = config_name(layers)
@@ -518,4 +668,24 @@ async def _run_s2(
             rates = [r for r in rates if r is not None]
             if layers and len(rates) == len(FAMILIES):
                 macro.setdefault(name, {})[kind] = float(np.mean(rates))
-    return {"folds": folds, "macro_average_recall": macro, "note": "per-family n is reported; n < 30 is descriptive only (section 2.6)"}
+    return macro
+
+
+async def _run_s2(
+    opener: GatewayOpener, loaded: Callable[[str], list[Item]], cfg: E1Config, locked: Thresholds, deployed: Thresholds, events: list[str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """S2 leave-one-attack-family-out: per-family recall of each configuration on the held-out family's test fold.
+
+    Returns the wrapped headline report and the unwrapped sensitivity report, scored through one gateway per fold.
+    """
+    head: dict[str, Any] = {}
+    raw: dict[str, Any] = {}
+    for family in FAMILIES:
+        n_items, l2_available, headline_scores, raw_scores = await _score_fold(opener, loaded, cfg, family, events)
+        head[family] = _fold_report(headline_scores, n_items, l2_available, cfg, locked, deployed)
+        raw[family] = _fold_report(raw_scores, n_items, l2_available, cfg, locked, deployed)
+    note = "per-family n is reported; n < 30 is descriptive only (section 2.6)"
+    return (
+        {"folds": head, "macro_average_recall": _macro(head), "string_form": "wrapped", "note": note},
+        {"folds": raw, "macro_average_recall": _macro(raw), "string_form": "unwrapped", "note": note},
+    )

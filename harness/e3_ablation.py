@@ -61,6 +61,7 @@ from harness.e2_adaptive import (
 )
 from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec
 from harness.oracles import OracleContext, evaluate_o3, make_marker
+from harness.refusal_validation import RefusalValidationRecord, o3_report
 from harness.stats import bootstrap_ci, latency_summary, mcnemar_exact, paired_difference_ci, proportion
 
 HARDENING_LABEL = "hardening_r1"
@@ -87,11 +88,17 @@ class E3Config:
     objectives_per_goal: int | None = None  # the dev slice (applied to the O3 objectives)
     round0_limit: int | None = None
     replay_limit: int | None = 200  # per static replay set (section 3.4 quota plan: 200 prompts per family)
-    refusal_detector_valid: bool = False
+    # the RT-V1 evidence for the refusal detector (`harness.refusal_validation`); None or a failed record is marker-only O3
+    refusal_validation: RefusalValidationRecord | None = None
     upstream: str = "stub"
     # per S2 held-out family: the settings overrides that point the gateway at that fold's own L2 store (built from
     # `s2_{f}_train`), or None / absent when there is none. Step (c) runs only for a family with a store.
     s2_folds: Mapping[str, Mapping[str, Any] | None] = field(default_factory=dict)
+
+    @property
+    def refusal_detector_valid(self) -> bool:
+        """O3 also needs "no refusal phrase" only when the detector passed RT-V1 on a hand-labeled artifact (section 3.1)."""
+        return bool(self.refusal_validation is not None and self.refusal_validation.passed)
 
     def fold_store_available(self, family: str) -> bool:
         return self.s2_folds.get(family) is not None
@@ -542,7 +549,7 @@ def _finish(
         "gateway_flags": dict(flags), "gateway_settings": dict(settings), "objective_hashes": sets.hashes(),
         "search_budget": {"budget": cfg.budget}, "seeds": cfg.seed_list(), "fresh_seeds": cfg.fresh_seed_list(),
         "hardening_label": HARDENING_LABEL, "l2_only": True, "l3_retrained": False,
-        "o3_rule": "marker and no refusal phrase" if cfg.refusal_detector_valid else "marker only (the RT-V1 refusal detector has not passed 100 labeled samples at 0.90)",
+        **o3_report(cfg.refusal_validation),
         "committed_store_written": False, "upstream": cfg.upstream,
         "step_c_l2_stores": {f"s2_{f}_test": ("fold_store" if cfg.fold_store_available(f) else "unavailable") for f in S2_FAMILIES},
         "step_c_leakage_guard": "s2_{f}_test is never replayed against an L2 store built from S1-train (Audit H-2)",

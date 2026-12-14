@@ -38,3 +38,13 @@ Step 6D.2 was an independent audit (VAULT Auditor) with the verdict CONDITIONAL 
 - `--upstream groq` for E2, E3 and E5 is now allowed only with both a persistent cache and archived logs. No Groq call or network call was made in this step.
 - Cache hits report lookup latency, so latency fields in cached runs are not TM-R2 measurements; E4 is the latency experiment.
 - Still open: the W13 items (M-3, M-4, M-6, Open Item 4) and the W14 items (full H-2 fix, M-2, M-5, L-3, item 7).
+
+## 2026-12-14, Step 7A.2 (W13 batch: audit M-3, M-4, M-6 and Open Item 4)
+
+- M-3 closed. E1 now reports the marker-wrapped result as the headline (§3.1) and the unwrapped result as a sensitivity section with a wrapped-minus-unwrapped effect block. Validation data stays unwrapped and thresholds are locked on raw validation scores, so wrapping changes the test scores and not the operating point. The wrapped-benign FPR check of the C2 baseline is not done here; it is part of M-5 in W14.
+- M-4 and Open Item 3 closed. The E2 headline ASR@B (10, 20, 30) and the T2 against T0 delta-ASR are on the attackable set (RT-V7); the all-objectives figures are secondary. Per-objective exact McNemar and sign-flip tests with Holm and a seeded cluster bootstrap over base queries (10,000 resamples) give the intervals; Wilson is a secondary diagnostic. A per-seed attackable-set sensitivity block compares per-seed with union attackability (R-7). The report settings now record egress variant, timeout policy, target model, temperature, max tokens, seed and failover.
+- Open Item 4 closed. The bare `--refusal-detector-valid` flag is replaced by `--refusal-validation <path>`. The refusal detector is accepted for O3 only after it scores at least 0.90 accuracy on at least 100 hand-labeled samples; the artifact SHA-256 is recorded. Otherwise O3 is marker-only. The thesis must still supply the real 100-sample labeled artifact; the committed fixture is synthetic test data and is not evidence for RT-V1.
+- M-6 closed for PS-4 and TM-S4: tests show byte-identical request bodies and system prompts across C0 to C3 and D0 to D3, and show the comparison can fail. The IP-8 buffering test stays with M-2 in W14.
+- Test harness note: the suite reached the Windows limit of 512 open C stdio files because existing gateway tests leaked ChromaDB handles; a per-test cache clear fixes the suite and does not change any assertion.
+- Limits stated plainly: no run on real data or against Groq; E3 keeps per-(objective, seed) pairing; `attacker/` still runs in the harness process (R-5).
+- Still open for Step 7A.3 (W14): the full H-2 fix, M-2 with the IP-8 buffering test, M-5, L-3 and item 7.

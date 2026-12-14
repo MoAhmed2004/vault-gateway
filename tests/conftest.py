@@ -168,3 +168,21 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
                 return sock_sendto
 
             monkeypatch.setattr(loop_class, "sock_sendto", make_sendto_guard(real_sock_sendto))
+
+
+@pytest.fixture(autouse=True)
+def _release_chroma_handles() -> Any:
+    """Release the ChromaDB files a test left open (Step 7A.2).
+
+    `chromadb.PersistentClient` keeps its system, and with it four open files per store, in a
+    process-wide cache that survives the test. About 100 gateway tests each left four handles
+    behind, which reached the Windows limit of 512 C stdio files near the end of the suite and
+    failed an unrelated TLS test with "Too many open files". Clearing the cache after each test
+    closes them. It does not change any assertion.
+    """
+    yield
+    try:
+        from chromadb.api.shared_system_client import SharedSystemClient
+    except ImportError:
+        return
+    SharedSystemClient.clear_system_cache()

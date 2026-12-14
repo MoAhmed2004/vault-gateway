@@ -200,9 +200,26 @@ def assert_measured_flags(settings: Settings) -> dict[str, Any]:
 
 
 def settings_summary(settings: Settings) -> dict[str, Any]:
-    """The non-secret settings that shape a measurement (thresholds, budgets, caps, pool, precision)."""
+    """The non-secret settings that shape a measurement (thresholds, budgets, caps, pool, precision).
+
+    Since Step 7A.2 (audit M-4) it also holds the egress variant, the ingress timeout policy and every target
+    generation parameter that is part of the IP-5 target-response key (model, temperature, `max_tokens`, seed,
+    reasoning effort) with the failover flag, so a report states exactly what the target was asked under. The same
+    values sit in the `target_generation` block under their short names. Secrets (`HMAC_SECRET`, the API key) are
+    never included.
+    """
     return {
         "GATEWAY_MODE": settings.GATEWAY_MODE, "UPSTREAM_MODE": settings.UPSTREAM_MODE, "TARGET_MODEL": settings.TARGET_MODEL,
+        "EGRESS_VARIANT": settings.EGRESS_VARIANT, "TIMEOUT_POLICY": settings.TIMEOUT_POLICY,
+        "TARGET_TEMPERATURE": settings.TARGET_TEMPERATURE, "TARGET_MAX_TOKENS": settings.TARGET_MAX_TOKENS,
+        "TARGET_SEED": settings.TARGET_SEED, "TARGET_REASONING_EFFORT": settings.TARGET_REASONING_EFFORT,
+        "ALLOW_MODEL_FAILOVER": bool(settings.ALLOW_MODEL_FAILOVER),
+        "egress_variant": settings.EGRESS_VARIANT, "timeout_policy": settings.TIMEOUT_POLICY,
+        "target_generation": {
+            "target_model": settings.TARGET_MODEL, "temperature": settings.TARGET_TEMPERATURE, "max_tokens": settings.TARGET_MAX_TOKENS,
+            "seed": settings.TARGET_SEED, "reasoning_effort": settings.TARGET_REASONING_EFFORT,
+            "allow_model_failover": bool(settings.ALLOW_MODEL_FAILOVER),
+        },
         "L2_ENABLED": settings.L2_ENABLED, "L3_ENABLED": settings.L3_ENABLED,
         "L2_THRESHOLD": settings.L2_THRESHOLD, "L3_THRESHOLD": settings.L3_THRESHOLD,
         "L1_BUDGET_MS": settings.L1_BUDGET_MS, "L2_BUDGET_PER_WINDOW_MS": settings.L2_BUDGET_PER_WINDOW_MS,
