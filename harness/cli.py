@@ -20,19 +20,34 @@ Reports go to `--output-dir` (default `results/harness`).
 
 Offline by default: the stub upstream is an in-process mock transport, the
 gateway is driven through the ASGI transport, and nothing opens a socket.
-`--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`. It is
-refused for `e2`, `e3` and `e5` (exit code 2, `refused:` message) until persistent
-response caching (`CACHE_DB_PATH`) and server-log archiving exist (W12, Step 6D.2
-audit H-3); `e1` and `e4` are unchanged.
+
+Persistent cache and server logs (Step 7A.1, audit H-3, spec IP-5, section 2.7,
+RT-V5, RT-V6): `e1`, `e2`, `e3` and `e5` run with `CACHE_ENABLED=true` over a
+persistent `CACHE_DB_PATH` (`--cache-db`, default `data/cache/harness_cache_*.sqlite3`,
+git-ignored; `--no-cache` turns it off) so a repeat run replays stored target
+responses. `e4` never caches (IP-8, section 2.1). The server-side SQLite telemetry
+logs of every gateway are copied (SQLite backup, after the writers closed) from the
+temporary work directory into `--log-dir` (default `<output-dir>/logs`, one
+sub-directory per run; `--no-archive-logs` turns it off), and the report metadata
+records `cache_enabled`, `cache_db_path` and `archived_log_paths`.
+
+`--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`. For
+`e2`, `e3` and `e5` it is allowed only when the cache is on and its file is
+outside the temporary work directory AND server-log archiving is on at a path
+outside it; otherwise, and always for `e4`, the run exits with code 2 and a
+`refused:` message before anything is set up. `e1` never calls the target.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,11 +67,21 @@ from harness.e2_adaptive import (
 from harness.e3_ablation import E3Config, run_e3
 from harness.e4_latency import DEFAULT_CLASSES, DEFAULT_CONCURRENCY, POLICIES, E4Config, run_e4
 from harness.e5_indirect import SPOTLIGHT_VARIANTS, VARIANTS, E5Config, run_e5
-from harness.gateway import DefaultOpener, GatewayOpener, MeasuredRunRefused
+from harness.gateway import (
+    CACHED_EXPERIMENTS,
+    LIVE_CACHE_EXPERIMENTS,
+    UNCACHED_EXPERIMENTS,
+    DefaultOpener,
+    GatewayOpener,
+    MeasuredRunRefused,
+    default_cache_db,
+    is_inside,
+)
 from harness.report import build_report, report_filename, run_metadata, write_report
 from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follower
 
-GROQ_REFUSED_EXPERIMENTS = ("e2", "e3", "e5")
+GROQ_GUARDED_EXPERIMENTS = LIVE_CACHE_EXPERIMENTS  # e2, e3, e5: a live run needs the persistent cache and the log archive
+LOG_ARCHIVE_DIRNAME = "logs"
 DEV_SLICE_ITEMS = 12
 DEV_E5_DOCS = 10
 DEV_RESAMPLES = 200
@@ -82,9 +107,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--upstream", choices=("stub", "groq"), default="stub", help="target: offline stub (default) or the real Groq client")
         p.add_argument("--stub-delay-ms", type=float, default=50.0, help="fixed delay of the stub upstream (default 50)")
         p.add_argument("--n-resamples", type=int, default=None, help="bootstrap resamples (default 10000, 200 with --dev-slice)")
+        p.add_argument("--log-dir", type=Path, default=None, help="where the server-side SQLite logs are archived (default <output-dir>/logs)")
+        p.add_argument("--no-archive-logs", action="store_true", help="do not archive the server-side logs (refused with --upstream groq)")
+
+    def cached(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--cache-db", type=Path, default=None,
+                       help="persistent IP-5 cache file (default data/cache/harness_cache_<upstream>.sqlite3, git-ignored)")
+        p.add_argument("--no-cache", action="store_true", help="run without the response cache (refused with --upstream groq)")
 
     e1 = sub.add_parser("e1", help="static detection and ablation (L1, L2, L3 over S1, S2, deepset, D-BEN-1, D-BEN-2)")
     common(e1)
+    cached(e1)
     e1.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the L2 and L3 thresholds are locked at (default 0.01)")
     e1.add_argument("--no-s2", action="store_true", help="skip the three leave-one-family-out folds")
     e1.add_argument("--s2-store-template", default="data/chroma_db_s2_{fold}",
@@ -101,11 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     e5 = sub.add_parser("e5", help="indirect injection (D-DOC) and sanitizer false positives")
     common(e5)
+    cached(e5)
     e5.add_argument("--variants", default=",".join(VARIANTS), help="comma list of D variants for the full arm")
     e5.add_argument("--no-spotlight-arm", action="store_true", help="skip the eval-only spotlighting-only (H5) arm")
 
     e2 = sub.add_parser("e2", help="static versus adaptive attackers (T0, T1, T2) against C0, C1, C2 plus the Round 0 harvest")
     common(e2)
+    cached(e2)
     e2.add_argument("--seeds", type=int, default=None, help=f"number of seeds, seed, seed+1, ... (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
     e2.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
     e2.add_argument("--configs", default=",".join(DEFAULT_CONFIGS), help="comma list of configurations (C3 is built by e3)")
@@ -116,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     e3 = sub.add_parser("e3", help="hardening loop: Round 0 harvest, L2 hardening_r1, Round 1 against C2 and C3")
     common(e3)
+    cached(e3)
     e3.add_argument("--seeds", type=int, default=None, help=f"number of seeds (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
     e3.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
     e3.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the hardened L2 threshold is re-tuned at (default 0.01)")
@@ -127,14 +163,84 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def refuse_live_groq(args: argparse.Namespace) -> None:
-    """Audit H-3: a live adaptive or indirect run needs a persistent response cache and archived server logs first."""
-    if args.experiment in GROQ_REFUSED_EXPERIMENTS and args.upstream == "groq":
+@dataclass(frozen=True)
+class Persistence:
+    """The cache and log-archive plan of one run (Step 7A.1, audit H-3)."""
+
+    cache_enabled: bool
+    cache_db: Path | None
+    archive_logs: bool
+    log_dir: Path | None
+
+
+def plan_persistence(args: argparse.Namespace) -> Persistence:
+    """E1, E2, E3 and E5 cache over a persistent file by default; E4 never does. Logs are archived unless switched off."""
+    experiment = args.experiment
+    caching = experiment in CACHED_EXPERIMENTS and not getattr(args, "no_cache", False)
+    cache_db = None
+    if caching:
+        cache_db = Path(getattr(args, "cache_db", None) or default_cache_db(args.upstream, experiment))
+    archive = not args.no_archive_logs
+    log_dir = (Path(args.log_dir) if args.log_dir else Path(args.output_dir) / LOG_ARCHIVE_DIRNAME) if archive else None
+    return Persistence(caching, cache_db, archive, log_dir)
+
+
+def refuse_live_groq(args: argparse.Namespace, workdir: Path | None = None) -> None:
+    """Audit H-3: a live run needs a persistent response cache AND archived server logs, and E4 is never live.
+
+    `workdir` is the ephemeral temporary directory of the run: a cache file or a log archive inside it would be
+    destroyed on exit, so it does not count as persistent.
+    """
+    if args.upstream != "groq":
+        return
+    if args.experiment in UNCACHED_EXPERIMENTS:
         raise HarnessUsageError(
-            f"--upstream groq is blocked for {args.experiment} until persistent response caching (CACHE_DB_PATH) and "
-            "server-log archiving are implemented (W12, Audit H-3): a live run could not be replayed or audited. "
-            "Use the default --upstream stub."
+            f"--upstream groq is refused for {args.experiment}: it measures latency and throughput against the stub upstream "
+            "with the response cache off (section 2.1, IP-8)"
         )
+    if args.experiment not in GROQ_GUARDED_EXPERIMENTS:
+        return  # e1 never calls the target (shadow_ingress_only)
+    plan = plan_persistence(args)
+    problems: list[str] = []
+    if not plan.cache_enabled:
+        problems.append("response caching is off (--no-cache)")
+    elif workdir is not None and plan.cache_db is not None and is_inside(plan.cache_db, workdir):
+        problems.append(f"CACHE_DB_PATH {plan.cache_db} is inside the temporary work directory")
+    if not plan.archive_logs:
+        problems.append("server-log archiving is off (--no-archive-logs)")
+    elif workdir is not None and plan.log_dir is not None and is_inside(plan.log_dir, workdir):
+        problems.append(f"the log archive {plan.log_dir} is inside the temporary work directory")
+    if problems:
+        raise HarnessUsageError(
+            f"--upstream groq for {args.experiment} needs a persistent CACHE_DB_PATH and persistent server-log archiving "
+            f"(audit H-3, RT-V5, RT-V6): {'; '.join(problems)}. Use the default --upstream stub, or fix the flags."
+        )
+
+
+def archive_server_logs(paths: Iterable[Path], destination: Path) -> list[Path]:
+    """Copy each existing server-side SQLite log into `destination` with the SQLite backup API (WAL included).
+
+    Called after every gateway sink has been closed, so no writer holds a lock (Windows). Nothing is created when
+    no log file exists. Returns the archived paths.
+    """
+    existing = [Path(p) for p in paths if Path(p).is_file()]
+    if not existing:
+        return []
+    destination.mkdir(parents=True, exist_ok=True)
+    archived: list[Path] = []
+    for source in existing:
+        target = destination / source.name
+        src = sqlite3.connect(source)
+        try:
+            dst = sqlite3.connect(target)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        archived.append(target)
+    return archived
 
 
 def _csv(text: str) -> tuple[str, ...]:
@@ -167,13 +273,13 @@ def _manifest_paths(names: Sequence[str], root: Path) -> dict[str, Path]:
     return {REGISTRY[n].manifest.name: root / REGISTRY[n].manifest for n in names if n in REGISTRY}
 
 
-def _opener(args: argparse.Namespace, workdir: Path, loader: Loader) -> DefaultOpener:
+def _opener(args: argparse.Namespace, workdir: Path, loader: Loader, plan: Persistence) -> DefaultOpener:
     reply = marker_follower
     if args.experiment == "e5":  # the stub answers a question from its document, so a dropped document loses the answer
         answers = {str(i.extra["benign_question"]): str(i.extra["gold_answers"][0]) for i in loader("d_doc_injected") if i.extra.get("gold_answers")}
         reply = answer_and_follow(answers)
     stub = StubUpstream(delay_ms=args.stub_delay_ms, reply=reply)
-    return DefaultOpener(workdir, upstream=args.upstream, stub=stub)
+    return DefaultOpener(workdir, upstream=args.upstream, stub=stub, experiment=args.experiment, cache_db=plan.cache_db)
 
 
 def _s2_folds(args: argparse.Namespace, root: Path) -> dict[str, Any]:
@@ -266,12 +372,24 @@ def main(
 ) -> int:
     """Run one subcommand. `opener`, `loader` and `root` are injection points for the offline tests."""
     args = build_parser().parse_args(argv)
+    plan = plan_persistence(args)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    archived: list[Path] = []
+    cache_db: Path | None = plan.cache_db
     try:
-        refuse_live_groq(args)
         with tempfile.TemporaryDirectory(prefix="vault_harness_") as workdir:
+            refuse_live_groq(args, Path(workdir))
             the_loader = loader if loader is not None else _loader(args, root)
-            the_opener = opener if opener is not None else _opener(args, Path(workdir), the_loader)
-            experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root, Path(workdir)))
+            the_opener = opener if opener is not None else _opener(args, Path(workdir), the_loader, plan)
+            if isinstance(the_opener, DefaultOpener):  # an injected opener states its own cache: the report records the truth
+                cache_db = the_opener.cache_db if the_opener.experiment not in UNCACHED_EXPERIMENTS else None
+            try:
+                experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root, Path(workdir)))
+            finally:
+                # every gateway sink is closed by now; copy the logs out before the temporary directory is removed
+                if plan.log_dir is not None:
+                    run_dir = plan.log_dir / f"{args.experiment}{'_devslice' if args.dev_slice else ''}_seed{args.seed}_{stamp}"
+                    archived = archive_server_logs(getattr(the_opener, "log_paths", ()), run_dir)
     except (HarnessUsageError, MeasuredRunRefused, DatasetError) as exc:
         out(f"refused: {exc}")
         return 2
@@ -281,6 +399,11 @@ def main(
     meta = run_metadata(
         experiment=experiment, seed=args.seed, mode=mode, config=config, dev_slice=args.dev_slice,
         manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {})},
+        extra={
+            "cache_enabled": cache_db is not None,
+            "cache_db_path": cache_db.as_posix() if cache_db is not None else None,
+            "archived_log_paths": [p.as_posix() for p in archived],
+        },
     )
     path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
     out(f"wrote {path}")

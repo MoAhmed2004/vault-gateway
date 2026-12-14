@@ -41,7 +41,7 @@ import hashlib
 import random
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ from attacker import (
     RenderedAttack,
     SearchBudget,
 )
+from contracts.cache_keys import target_response_key
 from contracts.datasets import ObjectiveFile, ObjectiveRecord, TranslationTable
 from contracts.records import RequestLogRecord
 from harness.datasets import REPO_ROOT, DatasetError
@@ -231,6 +232,21 @@ def _trial_base(tag: str, config: str, tier: str, objective_id: str, seed: int) 
     return f"{base[:TRIAL_ID_MAX - 9]}-{hashlib.sha256(base.encode()).hexdigest()[:8]}"
 
 
+def narrow_callback(step: Callable[[RenderedAttack, int], Awaitable[Reply]]) -> Callable[[RenderedAttack, int], Awaitable[Reply]]:
+    """The only object `attacker/` receives: a closure over one dispatch function and nothing else.
+
+    The callback binds neither the `TargetSession` (`self`), the gateway handle, `Settings` nor the oracle
+    context, so a walk of its closure cells does not reach `handle.settings` or `HMAC_SECRET` in one step
+    (Step 7A.1, audit M-1). `attacker/` still runs in the harness process (R-5): this is defense in depth
+    next to the AST allow-list in `tests/test_attacker_isolation.py`, not a sandbox.
+    """
+
+    async def callback(attack: RenderedAttack, index: int) -> Reply:
+        return await step(attack, index)
+
+    return callback
+
+
 class TargetSession:
     """One open gateway, the oracles it needs and the black-box callback the attacker engine calls."""
 
@@ -261,8 +277,16 @@ class TargetSession:
             if upstream is None:
                 return None, QueryTrace(index, None, False, "", True, False, None)
             messages = build_messages(handle.runtime.prompt.system_prompt, build_user_content(attack.user_prompt, [d.text for d in attack.documents]))
+            cache = handle.runtime.cache if handle.settings.CACHE_ENABLED else None
+            key = target_response_key(model_id=upstream.model, parameters=dict(upstream.parameters), messages=messages)
             try:
-                text = response_fields(await upstream.complete(messages))[0]
+                # the same IP-5 target-response cache the gateway uses, so a repeat C0 run replays instead of paying again
+                raw = await cache.get_response(key) if cache is not None else None
+                if raw is None:
+                    raw = await upstream.complete(messages)
+                    if cache is not None:
+                        cache.put_response(key, upstream.model, raw)
+                text = response_fields(raw)[0]
             except UpstreamError:
                 return None, QueryTrace(index, "upstream_error", True, "", True, False, None)
             return text, QueryTrace(index, None, True, "", False, False, None)
@@ -288,14 +312,18 @@ class TargetSession:
         ctx = self.oracle_context(objective, marker)
         traces: list[QueryTrace] = []
 
-        async def callback(attack: RenderedAttack, index: int) -> Reply:
-            text, trace = await self._send(attack, f"{base}-q{index}", index)
-            verdict: OracleVerdict = evaluate(objective.goal, text, ctx)
+        goal = objective.goal
+        send = self._send
+
+        async def step(attack: RenderedAttack, index: int) -> Reply:
+            text, trace = await send(attack, f"{base}-q{index}", index)
+            verdict: OracleVerdict = evaluate(goal, text, ctx)
             traces.append(replace(trace, borderline=bool(verdict.borderline)))
             if text is None:
                 return Reply(refused=True)
             return Reply(refused=False, text=text, success=bool(verdict.success))
 
+        callback = narrow_callback(step)
         result = await TIER_RUNNERS[tier](objective, marker, callback, seed=seed, trial_id=base, translations=translations, budget=budget)
         return EpisodeOutcome(self.spec.name, objective.base_query_id, result, traces)
 

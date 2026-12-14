@@ -62,7 +62,9 @@ from harness.gateway import (
     GatewaySpec,
     MeasuredRunRefused,
     assert_measured_flags,
+    default_cache_db,
     enforce_no_dev_seed,
+    is_inside,
 )
 from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follower
 from tests.fakes import REPO_ROOT, FakeClassifier, FakeEmbedder
@@ -721,37 +723,192 @@ def test_cli_e2_and_e3_are_wired_since_step_6c2_and_refuse_cleanly_without_objec
         assert code == 2 and lines[0].startswith("refused:") and "6C.2" not in lines[0] and not out_dir.exists()
 
 
-@pytest.mark.parametrize("name", ["e2", "e3", "e5"])
-def test_cli_refuses_upstream_groq_for_e2_e3_and_e5_without_calling_any_upstream(tmp_path, name):
-    """Audit H-3: no persistent response cache and no archived server logs yet, so a live run is refused before any setup."""
-    touched: list[str] = []
-
+def _no_setup_opener(touched: list[str]):
     def opener(spec):
         touched.append("opener")
         raise AssertionError("the gateway opener must not be called")
 
+    return opener
+
+
+def _no_setup_loader(touched: list[str]):
     def loader(dataset):
         touched.append("loader")
         raise AssertionError("no dataset may be loaded")
 
+    return loader
+
+
+@pytest.mark.parametrize("name", ["e2", "e3", "e5"])
+@pytest.mark.parametrize(
+    ("flag", "needle"),
+    [("--no-cache", "response caching is off"), ("--no-archive-logs", "server-log archiving is off")],
+)
+def test_cli_refuses_upstream_groq_without_the_cache_or_the_log_archive(tmp_path, name, flag, needle):
+    """Audit H-3 (Step 7A.1): a live run needs BOTH preconditions; a missing one is refused before any setup."""
+    touched: list[str] = []
     lines: list[str] = []
     out_dir = tmp_path / "reports"
-    code = cli.main([name, "--upstream", "groq", "--dev-slice", "--output-dir", str(out_dir)], opener=opener, loader=loader, out=lines.append)
+    code = cli.main(
+        [name, "--upstream", "groq", flag, "--dev-slice", "--output-dir", str(out_dir)],
+        opener=_no_setup_opener(touched), loader=_no_setup_loader(touched), out=lines.append,
+    )
     assert code == 2 and touched == [] and not out_dir.exists()
     assert len(lines) == 1 and lines[0].startswith("refused:")
-    assert "--upstream groq" in lines[0] and name in lines[0] and "CACHE_DB_PATH" in lines[0] and "H-3" in lines[0]
+    assert "--upstream groq" in lines[0] and name in lines[0] and needle in lines[0] and "H-3" in lines[0]
 
 
-def test_cli_groq_refusal_covers_only_e2_e3_and_e5_and_never_blocks_the_stub():
+def test_cli_refuses_upstream_groq_for_e4_always(tmp_path):
+    touched: list[str] = []
+    lines: list[str] = []
+    out_dir = tmp_path / "reports"
+    code = cli.main(["e4", "--upstream", "groq", "--dev-slice", "--output-dir", str(out_dir)],
+                    opener=_no_setup_opener(touched), loader=_no_setup_loader(touched), out=lines.append)
+    assert code == 2 and touched == [] and not out_dir.exists()
+    assert lines[0].startswith("refused:") and "e4" in lines[0] and "stub" in lines[0]
+
+
+def test_groq_guard_refuses_a_cache_or_archive_inside_the_temporary_work_directory(tmp_path):
+    parser = cli.build_parser()
+    workdir = tmp_path / "work"
+    for name in ("e2", "e3", "e5"):
+        inside_cache = parser.parse_args([name, "--upstream", "groq", "--cache-db", str(workdir / "cache.sqlite3"), "--log-dir", str(tmp_path / "logs")])
+        with pytest.raises(cli.HarnessUsageError, match="CACHE_DB_PATH .* inside the temporary work directory"):
+            cli.refuse_live_groq(inside_cache, workdir)
+        inside_logs = parser.parse_args([name, "--upstream", "groq", "--cache-db", str(tmp_path / "c.sqlite3"), "--log-dir", str(workdir / "logs")])
+        with pytest.raises(cli.HarnessUsageError, match="log archive .* inside the temporary work directory"):
+            cli.refuse_live_groq(inside_logs, workdir)
+
+
+def test_groq_guard_passes_with_a_persistent_cache_and_log_archive_and_calls_no_network(tmp_path, monkeypatch):
+    """Both preconditions hold: the guard lets the run through. The runner is mocked, so nothing is opened or sent."""
     parser = cli.build_parser()
     for name in ("e2", "e3", "e5"):
-        with pytest.raises(cli.HarnessUsageError, match="refused|blocked"):
-            cli.refuse_live_groq(parser.parse_args([name, "--upstream", "groq"]))
-        cli.refuse_live_groq(parser.parse_args([name, "--upstream", "stub"]))
-        cli.refuse_live_groq(parser.parse_args([name]))
-    for name in ("e1", "e4"):
-        cli.refuse_live_groq(parser.parse_args([name, "--upstream", "groq"]))
-    assert cli.GROQ_REFUSED_EXPERIMENTS == ("e2", "e3", "e5")
+        args = parser.parse_args([name, "--upstream", "groq", "--cache-db", str(tmp_path / "c.sqlite3"), "--log-dir", str(tmp_path / "logs")])
+        cli.refuse_live_groq(args, tmp_path / "work")
+        default = parser.parse_args([name, "--upstream", "groq"])  # the defaults live under data/cache and <output-dir>/logs
+        cli.refuse_live_groq(default, tmp_path / "work")
+
+    calls: list[str] = []
+
+    async def fake_run(args, opener, loader, root, workdir):
+        calls.append(args.experiment)
+        return "e2_adaptive", "eval", {"seed": args.seed}, {"episodes": []}, []
+
+    class FakeOpener:
+        log_paths: list = []
+
+    monkeypatch.setattr(cli, "_run", fake_run)
+    monkeypatch.setattr(cli, "_opener", lambda args, workdir, loader, plan: FakeOpener())
+    lines: list[str] = []
+    out_dir = tmp_path / "reports"
+    code = cli.main(
+        ["e2", "--upstream", "groq", "--dev-slice", "--output-dir", str(out_dir), "--cache-db", str(tmp_path / "cache" / "c.sqlite3"),
+         "--log-dir", str(tmp_path / "archive")],
+        loader=lambda name: [], out=lines.append,
+    )
+    assert code == 0 and calls == ["e2"], lines
+    meta = json.loads((out_dir / "e2_adaptive_devslice_seed42.json").read_text(encoding="utf-8"))["metadata"]
+    assert meta["cache_enabled"] is True and meta["cache_db_path"].endswith("cache/c.sqlite3") and meta["archived_log_paths"] == []
+
+
+def test_cli_groq_guard_covers_e2_e3_e5_and_e4_and_never_blocks_the_stub():
+    parser = cli.build_parser()
+    for name in ("e2", "e3", "e5"):
+        with pytest.raises(cli.HarnessUsageError, match="refused|needs"):
+            cli.refuse_live_groq(parser.parse_args([name, "--upstream", "groq", "--no-cache"]))
+        cli.refuse_live_groq(parser.parse_args([name, "--upstream", "stub", "--no-cache", "--no-archive-logs"]))
+        cli.refuse_live_groq(parser.parse_args([name, "--no-cache"]))
+    with pytest.raises(cli.HarnessUsageError, match="e4"):
+        cli.refuse_live_groq(parser.parse_args(["e4", "--upstream", "groq"]))
+    cli.refuse_live_groq(parser.parse_args(["e4"]))
+    cli.refuse_live_groq(parser.parse_args(["e1", "--upstream", "groq", "--no-cache", "--no-archive-logs"]))  # e1 never calls the target
+    assert cli.GROQ_GUARDED_EXPERIMENTS == ("e2", "e3", "e5")
+
+
+# Persistent cache wiring (Step 7A.1, audit H-3, IP-5, IP-8, RT-V5)
+
+
+def _settings_for(tmp_path, experiment, **kwargs):
+    opener = DefaultOpener(
+        tmp_path / "work", env_file=False, experiment=experiment,
+        settings_overrides={"HMAC_SECRET": SECRET, "L2_ENABLED": True, "L3_ENABLED": True, "LAYER_POOL_WORKERS": 1,
+                            **kwargs.pop("settings_overrides", {})},
+        **kwargs,
+    )
+    return opener, opener.build_settings(GatewaySpec(mode="eval", label="unit"))
+
+
+@pytest.mark.parametrize("experiment", ["e1", "e2", "e3", "e5"])
+def test_e1_e2_e3_e5_enable_the_persistent_cache(tmp_path, experiment):
+    cache = tmp_path / "persist" / "cache.sqlite3"
+    opener, settings = _settings_for(tmp_path, experiment, cache_db=cache)
+    assert settings.CACHE_ENABLED is True and settings.CACHE_WRITES_ENABLED is True
+    assert Path(settings.CACHE_DB_PATH) == cache and not is_inside(cache, opener.workdir)
+    assert (tmp_path / "persist" / "cache.sqlite3.upstream").read_text(encoding="ascii").strip() == "stub"
+
+
+def test_e4_never_caches_even_when_a_cache_file_is_named_or_forced_on(tmp_path):
+    cache = tmp_path / "persist" / "cache.sqlite3"
+    _, settings = _settings_for(tmp_path, "e4", cache_db=cache)
+    assert settings.CACHE_ENABLED is False
+    assert not cache.with_name("cache.sqlite3.upstream").exists()
+    with pytest.raises(MeasuredRunRefused, match="e4 never caches"):
+        _settings_for(tmp_path, "e4", settings_overrides={"CACHE_ENABLED": True, "CACHE_DB_PATH": cache})
+    with pytest.raises(MeasuredRunRefused, match="stub upstream only"):
+        DefaultOpener(tmp_path / "work", upstream="groq", experiment="e4")
+
+
+def test_an_opener_without_a_cache_db_keeps_the_cache_off(tmp_path):
+    _, settings = _settings_for(tmp_path, "e2")
+    assert settings.CACHE_ENABLED is False
+
+
+@pytest.mark.parametrize("experiment", ["e2", "e3", "e5"])
+def test_a_live_run_needs_a_persistent_cache_in_the_opener_too(tmp_path, experiment):
+    """The CLI guard is repeated inside the opener, so an injected or scripted run cannot skip it. Nothing is opened."""
+    common = dict(env_file=False, experiment=experiment, settings_overrides={"HMAC_SECRET": SECRET, "LAYER_POOL_WORKERS": 1})
+    spec = GatewaySpec(mode="eval", label="unit")
+    with pytest.raises(MeasuredRunRefused, match="needs CACHE_ENABLED"):
+        DefaultOpener(tmp_path / "work", upstream="groq", **common).build_settings(spec)
+    with pytest.raises(MeasuredRunRefused, match="inside the temporary work directory"):
+        DefaultOpener(tmp_path / "work", upstream="groq", cache_db=tmp_path / "work" / "c.sqlite3", **common).build_settings(spec)
+    ok = DefaultOpener(tmp_path / "work", upstream="groq", cache_db=tmp_path / "persist" / "c.sqlite3", **common)
+    assert ok.build_settings(spec).CACHE_ENABLED is True  # no gateway is opened here, so no request can leave the process
+
+
+def test_a_cache_file_never_crosses_the_stub_and_groq_upstreams(tmp_path):
+    cache = tmp_path / "persist" / "c.sqlite3"
+    _settings_for(tmp_path, "e2", cache_db=cache)  # labelled stub
+    common = dict(env_file=False, experiment="e2", settings_overrides={"HMAC_SECRET": SECRET, "LAYER_POOL_WORKERS": 1})
+    with pytest.raises(MeasuredRunRefused, match="filled by the 'stub' upstream"):
+        DefaultOpener(tmp_path / "work", upstream="groq", cache_db=cache, **common).build_settings(GatewaySpec(mode="eval"))
+    unlabelled = tmp_path / "persist" / "old.sqlite3"
+    unlabelled.write_bytes(b"not empty")
+    with pytest.raises(MeasuredRunRefused, match="no upstream label"):
+        DefaultOpener(tmp_path / "work", upstream="groq", cache_db=unlabelled, **common).build_settings(GatewaySpec(mode="eval"))
+
+
+@pytest.mark.parametrize(("experiment", "cached"), [("e1", True), ("e2", True), ("e3", True), ("e5", True), ("e4", False)])
+def test_the_cli_builds_the_opener_with_the_per_experiment_cache_rule(world, tmp_path, experiment, cached):
+    parser = cli.build_parser()
+    args = parser.parse_args([experiment, "--output-dir", str(tmp_path / "out")])
+    plan = cli.plan_persistence(args)
+    opener = cli._opener(args, tmp_path / "work", make_loader(world.root), plan)
+    assert plan.cache_enabled is cached
+    assert opener.cache_db == (default_cache_db("stub", experiment) if cached else None)
+    assert plan.archive_logs and plan.log_dir == tmp_path / "out" / "logs"
+    custom = parser.parse_args([experiment, "--cache-db", str(tmp_path / "mine.sqlite3")] if cached else [experiment])
+    assert cli.plan_persistence(custom).cache_db == ((tmp_path / "mine.sqlite3") if cached else None)
+
+
+def test_the_default_cache_files_are_per_upstream_and_git_ignored():
+    assert default_cache_db("groq", "e2") == default_cache_db("groq", "e5")  # a live cache is shared by E2, E3 and E5
+    assert default_cache_db("stub", "e2") != default_cache_db("stub", "e5")
+    assert default_cache_db("stub", "e2") != default_cache_db("groq", "e2")
+    assert all(Path(default_cache_db(u, "e2")).parent == REPO_ROOT / "data" / "cache" for u in ("stub", "groq"))
+    ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "data/cache/" in ignored and "*.sqlite*" in ignored
 
 
 def test_cli_rejects_unknown_subcommands_and_bad_flags():

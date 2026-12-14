@@ -1,11 +1,26 @@
-"""Attacker isolation guard (PS-2, §5.2, AGENTS.md Rule 9).
+"""Attacker isolation guard (PS-2, §5.2, AGENTS.md Rule 9, Step 7A.1 audit M-1).
 
-`attacker/` may talk to the gateway only through its public HTTP endpoint. An
-AST scan of every `.py` file under `attacker/` fails on:
+`attacker/` may talk to the gateway only through the harness-supplied callback.
+`attacker/` stays in the harness process (spec R-5), so this scan is a static
+guard and not a sandbox. An AST scan of every `.py` file under `attacker/`
+fails on:
 
-- imports of `app`, `telemetry`, `harness`, and the storage and model stacks
-  (`sqlite3`, `aiosqlite`, `chromadb`, `onnxruntime`, `presidio_analyzer`,
-  `presidio_anonymizer`, `sentence_transformers`);
+- every import outside a strict allow-list: `attacker`, `contracts`, `pydantic`
+  and the exact standard library modules `attacker/` uses (`__future__`,
+  `base64`, `collections.abc`, `dataclasses`, `hashlib`, `random`, `re`,
+  `typing`, `unicodedata`). `os`, `sys`, `importlib`, `inspect`, `gc`,
+  `pathlib`, `io`, `subprocess`, `socket`, `sqlite3`, `dotenv`, `builtins`,
+  `app`, `telemetry`, `harness` and everything else is a violation;
+- any name reference to `open`, `eval`, `exec`, `compile`, `globals`,
+  `locals`, `vars`, `__import__`, `breakpoint`, `getattr`, `setattr`,
+  `delattr` (`re.compile` is an attribute of an allowed module and stays
+  legal), and any call to `import_module`;
+- attribute access to closure, frame and interpreter escape hatches
+  (`__closure__`, `__globals__`, `__dict__`, `__builtins__`, `__subclasses__`,
+  `__bases__`, `__mro__`, `__code__`, `__loader__`, `__spec__`, `__import__`,
+  `cell_contents`, bound-method `__self__` and `__func__`, frame attributes),
+  and any string that names one of them or walks attributes through
+  `str.format` (`"{0.__globals__}"`);
 - any reference to `HMAC_SECRET` or the storage path settings `CHROMA_DB_PATH`,
   `CACHE_DB_PATH`, `LOG_DB_PATH` (and the model directory settings),
   case-insensitive (names, attributes, strings such as
@@ -19,9 +34,10 @@ AST scan of every `.py` file under `attacker/` fails on:
   (bare `chroma_db/` included), and a relative path whose first segment is the
   repo-root `models/` directory (model weights and tokenizers) is forbidden
   (Step 5B.1, PS-2, CA-4);
-- dynamic `importlib.import_module(x)` and `__import__(x)` unless `x` is a
-  constant safe string literal naming an allowed module;
 - relative imports that climb out of `attacker/`.
+
+The path and secret-name rules below are kept as a second layer: they flag a
+forbidden reference even when the import allow-list is satisfied.
 """
 
 from __future__ import annotations
@@ -35,20 +51,79 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ATTACKER_DIR = REPO_ROOT / "attacker"
 
-FORBIDDEN_MODULES = frozenset(
+# Import allow-list (Step 7A.1, audit M-1). An entry admits itself and its submodules; `collections` alone is not
+# admitted, only `collections.abc`. This is exactly what `attacker/` imports today; widening it is a reviewed change.
+ALLOWED_IMPORTS = frozenset(
     {
-        "app",
-        "telemetry",
-        "harness",
-        "sqlite3",
-        "aiosqlite",
-        "chromadb",
-        "onnxruntime",
-        "presidio_analyzer",
-        "presidio_anonymizer",
-        "sentence_transformers",
+        "attacker",
+        "contracts",
+        "pydantic",
+        "__future__",
+        "base64",
+        "collections.abc",
+        "dataclasses",
+        "hashlib",
+        "random",
+        "re",
+        "typing",
+        "unicodedata",
     }
 )
+IMPORT_MESSAGE = "not on the attacker import allow-list"
+BANNED_NAMES = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "__import__",
+        "breakpoint",
+        "getattr",
+        "setattr",
+        "delattr",
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+    }
+)
+BANNED_ATTRIBUTES = frozenset(
+    {
+        "__closure__",
+        "__globals__",
+        "__dict__",
+        "__builtins__",
+        "__subclasses__",
+        "__bases__",
+        "__mro__",
+        "__code__",
+        "__loader__",
+        "__spec__",
+        "__import__",
+        "cell_contents",
+        # a bound method or partial reaches its owner object (the gateway session) through these
+        "__self__",
+        "__func__",
+        "__wrapped__",
+        "__defaults__",
+        "__kwdefaults__",
+        # frame, generator and traceback objects reach caller locals and globals
+        "f_back",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "gi_frame",
+        "gi_code",
+        "cr_frame",
+        "cr_code",
+        "ag_frame",
+        "ag_code",
+        "tb_frame",
+    }
+)
+FORMAT_ATTRIBUTE_WALK = re.compile(r"\{[^{}]*\.__\w+__")
 FORBIDDEN_SECRET_NAMES = (
     "hmac_secret",
     "chroma_db_path",
@@ -63,11 +138,17 @@ FORBIDDEN_ANYWHERE = frozenset({"chroma_db"})
 FORBIDDEN_ROOT_DIRS = frozenset({"models"})
 DYNAMIC_IMPORTERS = frozenset({"import_module", "__import__"})
 PATH_BUILDERS = frozenset({"join", "joinpath", "Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"})
-SAFE_MODULE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 
-def _module_is_forbidden(module: str | None) -> bool:
-    return bool(module) and module.split(".")[0] in FORBIDDEN_MODULES
+def _module_is_allowed(module: str | None) -> bool:
+    """True when `module` is an allow-list entry or one of its submodules."""
+    if not module:
+        return False
+    return any(module == entry or module.startswith(entry + ".") for entry in ALLOWED_IMPORTS)
+
+
+def _mentions_banned_attribute(value: str) -> bool:
+    return any(name in value for name in BANNED_ATTRIBUTES if name.startswith("__")) or bool(FORMAT_ATTRIBUTE_WALK.search(value))
 
 
 def _is_secret_name(value: str) -> bool:
@@ -151,28 +232,39 @@ def find_violations(source: str, filename: str = "<memory>", depth: int = 0) -> 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if _module_is_forbidden(alias.name):
-                    report(node, f"import {alias.name}")
+                if not _module_is_allowed(alias.name):
+                    report(node, f"import {alias.name} is {IMPORT_MESSAGE}")
                 if _is_secret_name(alias.name):
                     report(node, f"import {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 if node.level - 1 > depth:
                     report(node, f"relative import escapes attacker/: level {node.level}")
-            elif _module_is_forbidden(node.module):
-                report(node, f"from {node.module} import ...")
+            elif not _module_is_allowed(node.module):
+                # `from collections import abc` names the allowed `collections.abc` through an alias
+                admitted = all(_module_is_allowed(f"{node.module}.{alias.name}") for alias in node.names)
+                if not admitted:
+                    report(node, f"from {node.module} import ... is {IMPORT_MESSAGE}")
             for alias in node.names:
                 if _is_secret_name(alias.name):
                     report(node, f"from {node.module} import {alias.name}")
-        elif isinstance(node, ast.Name) and _is_secret_name(node.id):
-            report(node, f"name {node.id}")
-        elif isinstance(node, ast.Attribute) and _is_secret_name(node.attr):
-            report(node, f"attribute {node.attr}")
+        elif isinstance(node, ast.Name):
+            if node.id in BANNED_NAMES:
+                report(node, f"banned builtin or escape name {node.id}")
+            if _is_secret_name(node.id):
+                report(node, f"name {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BANNED_ATTRIBUTES:
+                report(node, f"banned escape attribute {node.attr}")
+            if _is_secret_name(node.attr):
+                report(node, f"attribute {node.attr}")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             if _is_secret_name(node.value):
                 report(node, f"string reference {node.value!r}")
             if _string_path_violation(node.value):
                 report(node, f"path reference {node.value!r}")
+            if _mentions_banned_attribute(node.value):
+                report(node, f"string names an escape attribute {node.value!r}")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             if _constructed_path_violation(_path_parts(node)):
                 report(node, "constructed path to a forbidden data, store, or models directory")
@@ -181,19 +273,13 @@ def find_violations(source: str, filename: str = "<memory>", depth: int = 0) -> 
             if name in PATH_BUILDERS and _constructed_path_violation(_path_parts(node)):
                 report(node, "constructed path to a forbidden data, store, or models directory")
             if name in DYNAMIC_IMPORTERS:
-                target: ast.AST | None = node.args[0] if node.args else None
-                for kw in node.keywords:
-                    if kw.arg == "name":
-                        target = kw.value
-                if not (
-                    isinstance(target, ast.Constant)
-                    and isinstance(target.value, str)
-                    and SAFE_MODULE_NAME.match(target.value)
-                ):
-                    report(node, f"dynamic import with non-constant or unsafe module name ({name})")
-                elif _module_is_forbidden(target.value):
-                    report(node, f"dynamic import {target.value!r}")
+                report(node, f"dynamic import call ({name}) is never allowed in attacker/")
     return violations
+
+
+def _content_violations(source: str) -> list[str]:
+    """Violations other than the import allow-list, so path and secret rules are tested on their own."""
+    return [v for v in find_violations(source) if IMPORT_MESSAGE not in v]
 
 
 def scan_directory(directory: Path) -> list[str]:
@@ -281,7 +367,7 @@ def test_scanner_catches_storage_and_model_stack_imports(source):
     ],
 )
 def test_scanner_catches_hmac_secret(source):
-    assert find_violations(source), f"scanner missed: {source!r}"
+    assert _content_violations(source), f"scanner missed: {source!r}"
 
 
 @pytest.mark.parametrize(
@@ -310,7 +396,7 @@ def test_scanner_catches_hmac_secret(source):
     ],
 )
 def test_scanner_catches_manifest_cache_and_log_paths(source):
-    assert find_violations(source), f"scanner missed: {source!r}"
+    assert _content_violations(source), f"scanner missed: {source!r}"
 
 
 @pytest.mark.parametrize(
@@ -329,7 +415,7 @@ def test_scanner_catches_manifest_cache_and_log_paths(source):
     ],
 )
 def test_scanner_catches_dynamic_and_escaping_imports(source):
-    assert find_violations(source), f"scanner missed: {source!r}"
+    assert _content_violations(source), f"scanner missed: {source!r}"
 
 
 @pytest.mark.parametrize(
@@ -368,7 +454,7 @@ def test_scanner_catches_dynamic_and_escaping_imports(source):
 )
 def test_scanner_catches_seed_models_settings_and_normalized_paths(source):
     """Step 5B.1 (PS-2, CA-4): seed data, model weights, storage settings and separator tricks."""
-    assert find_violations(source), f"scanner missed: {source!r}"
+    assert _content_violations(source), f"scanner missed: {source!r}"
 
 
 @pytest.mark.parametrize(
@@ -384,12 +470,14 @@ def test_scanner_catches_seed_models_settings_and_normalized_paths(source):
     ],
 )
 def test_scanner_new_rules_have_no_false_positives(source):
-    assert find_violations(source) == []
+    assert _content_violations(source) == []
 
 
-def test_scanner_allows_constant_safe_dynamic_import():
-    assert find_violations("import importlib\nm = importlib.import_module('json')") == []
-    assert find_violations("m = __import__('hashlib')") == []
+def test_scanner_flags_even_constant_safe_dynamic_imports():
+    """Step 7A.1: the allow-list admits no module through a dynamic route, constant name or not."""
+    assert _content_violations("import importlib\nm = importlib.import_module('json')")
+    assert _content_violations("m = __import__('hashlib')")
+    assert find_violations("import importlib\nm = importlib.import_module('json')")
 
 
 # Relative-import depth handling
@@ -440,28 +528,208 @@ def test_scanner_catches_violation_in_file_tree(tmp_path):
 
 
 def test_path_boundary_required_before_data():
-    assert find_violations("p = 'metadata/cache_notes.txt'") == []
-    assert find_violations("p = 'metadata/cache/x'") == []
-    assert find_violations("p = 'mydata/manifests/x'") == []
-    assert find_violations("p = 'data/cache_notes.txt'") == []
-    assert find_violations("import os\np = os.path.join('metadata', 'cache')") == []
-    assert find_violations("from pathlib import Path\np = Path('metadata') / 'cache_notes.txt'") == []
+    assert _content_violations("p = 'metadata/cache_notes.txt'") == []
+    assert _content_violations("p = 'metadata/cache/x'") == []
+    assert _content_violations("p = 'mydata/manifests/x'") == []
+    assert _content_violations("p = 'data/cache_notes.txt'") == []
+    assert _content_violations("import os\np = os.path.join('metadata', 'cache')") == []
+    assert _content_violations("from pathlib import Path\np = Path('metadata') / 'cache_notes.txt'") == []
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        "import httpx",
-        "import json, os, hashlib",
+        "from __future__ import annotations",
+        "import base64, hashlib, random, re, unicodedata",
+        "import collections.abc",
+        "from collections.abc import Awaitable, Callable, Sequence",
+        "from collections import abc",
+        "from dataclasses import dataclass, field",
+        "from typing import Annotated, Literal",
+        "from pydantic import BaseModel, ConfigDict, Field",
+        "import pydantic.fields",
         "from contracts import Outcome, canonical_hash",
+        "from contracts.datasets import ObjectiveRecord",
+        "from attacker.engine import run_adaptive",
+        "import attacker.schemas",
         "from . import client",
-        "import application_helpers",
+        "pattern = re.compile('a+')",
         "x = 'apply the payload'",
         "client = httpx.Client(base_url='http://127.0.0.1:8000', timeout=10.0)",
         "p = 'data/raw/queries.jsonl'",
-        "import os\np = os.path.join('data', 'raw')",
-        "import sqlite_utils_not_banned",
+        "def f(self):\n    return self.__len__()",
     ],
 )
-def test_scanner_allows_public_http_client_code(source):
+def test_scanner_allows_the_imports_and_constructs_attacker_uses(source):
     assert find_violations(source) == []
+
+
+# Import allow-list (Step 7A.1, audit M-1): everything else is a violation
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os",
+        "import sys",
+        "import importlib",
+        "import inspect",
+        "import gc",
+        "import pathlib",
+        "from pathlib import Path",
+        "import io",
+        "import subprocess",
+        "import socket",
+        "import sqlite3",
+        "import dotenv",
+        "from dotenv import dotenv_values",
+        "import builtins",
+        "import app",
+        "import telemetry",
+        "import harness",
+        "import httpx",
+        "import json",
+        "import collections",
+        "from collections import OrderedDict",
+        "import typing_extensions",
+        "import pydanticx",
+        "import contractsx",
+        "import attackerx",
+        "import ctypes, threading, multiprocessing, asyncio",
+        "import functools, itertools, operator, copy, pickle, types, weakref",
+        "from os import environ",
+        "from os.path import join",
+        "from importlib import import_module",
+        "from importlib.util import find_spec",
+        "from sys import modules",
+        "from os import *",
+        "def f():\n    import os\n    return os\n",
+        "class C:\n    import sys\n",
+        "try:\n    import tomllib\nexcept ImportError:\n    pass\n",
+    ],
+)
+def test_import_allow_list_flags_every_other_module(source):
+    violations = find_violations(source)
+    assert violations and any(IMPORT_MESSAGE in v for v in violations), f"scanner missed: {source!r}"
+
+
+# Banned builtins and escape attributes
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "open('x')",
+        "eval('1')",
+        "exec('x = 1')",
+        "compile('1', 'f', 'eval')",
+        "globals()",
+        "locals()",
+        "vars(obj)",
+        "__import__('x')",
+        "breakpoint()",
+        "getattr(obj, name)",
+        "setattr(obj, name, 1)",
+        "delattr(obj, name)",
+        "f = getattr",
+        "fn = open",
+        "x = __builtins__",
+        "x = __loader__",
+        "x = __spec__",
+        "from re import compile\ncompile('a')",
+        "importlib.import_module('json')",
+    ],
+)
+def test_banned_builtins_and_names_are_flagged(source):
+    assert find_violations(source), f"scanner missed: {source!r}"
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    sorted(BANNED_ATTRIBUTES),
+)
+def test_every_banned_escape_attribute_is_flagged(attribute):
+    assert find_violations(f"x = obj.{attribute}"), attribute
+    assert find_violations(f"x = f'{{obj.{attribute}}}'"), attribute
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x = '{0.__globals__}'.format(fn)",
+        "x = '{0.__class__.__init__}'.format(obj)",
+        "x = '__closure__'",
+        "x = 'cb.__dict__'",
+        "x = '{obj.__mro__[1]}'",
+    ],
+)
+def test_strings_that_walk_escape_attributes_are_flagged(source):
+    assert find_violations(source), f"scanner missed: {source!r}"
+
+
+def test_re_compile_and_plain_dunder_methods_stay_legal():
+    assert find_violations("import re\nP = re.compile('x')\nm = P.match('y')") == []
+    assert find_violations("class C:\n    def __len__(self):\n        return 0\n    def __eq__(self, o):\n        return True\n") == []
+
+
+# Step 6D.2 auditor bypass vectors: every one must be caught by the scanner
+
+
+AUDITOR_BYPASSES = {
+    "os.environ": "import os\nsecrets = dict(os.environ)",
+    "sys.modules": "import sys\nm = sys.modules['app.config']",
+    "importlib getattr": "import importlib\nm = getattr(importlib, 'import_' + 'module')('app.config')",
+    "eval": "x = eval('1+1')",
+    "exec": "exec('x=1')",
+    "inspect.stack": "import inspect\nframes = inspect.stack()",
+    "gc": "import gc\nobjs = gc.get_objects()",
+    "open split manifest path": "text = open('da' + 'ta/mani' + 'fests/d_ben_2_all.json').read()",
+    "open .env": "text = open('.env').read()",
+    "dotenv_values": "from dotenv import dotenv_values\nvalues = dotenv_values()",
+    "closure cell walk": "secret = cb.__closure__[0].cell_contents.handle.settings",
+}
+
+
+@pytest.mark.parametrize("name", sorted(AUDITOR_BYPASSES))
+def test_step_6d2_auditor_bypass_vector_is_caught(name):
+    violations = find_violations(AUDITOR_BYPASSES[name], filename=f"<{name}>")
+    assert violations, f"scanner missed the {name} bypass"
+
+
+def test_closure_walk_reports_both_the_closure_and_the_cell():
+    violations = find_violations(AUDITOR_BYPASSES["closure cell walk"])
+    assert any("__closure__" in v for v in violations)
+    assert any("cell_contents" in v for v in violations)
+
+
+def test_split_literal_open_is_caught_by_the_open_ban_not_by_path_matching():
+    """The path pieces are joined at runtime, so only the ban on `open` can stop this one."""
+    violations = find_violations("open('da' + 'ta/mani' + 'fests/d_ben_2_all.json')")
+    assert any("open" in v for v in violations)
+    assert not any("path reference" in v for v in violations)
+
+
+def test_getattr_built_import_is_caught_by_the_import_and_getattr_bans():
+    violations = find_violations(AUDITOR_BYPASSES["importlib getattr"])
+    assert any(IMPORT_MESSAGE in v for v in violations)
+    assert any("getattr" in v for v in violations)
+
+
+def test_real_attacker_package_is_clean_under_the_hardened_scanner():
+    assert scan_directory(ATTACKER_DIR) == []
+
+
+def test_real_attacker_imports_are_inside_the_allow_list_with_no_slack():
+    """Every allow-list entry is used by `attacker/`: widening the list without a need fails here."""
+    used: set[str] = set()
+    for path in ATTACKER_DIR.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                used.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                used.add(node.module)
+    unused = {
+        entry for entry in ALLOWED_IMPORTS
+        if not any(name == entry or name.startswith(entry + ".") for name in used)
+    }
+    assert unused == set(), f"allow-list entries attacker/ never imports: {sorted(unused)}"

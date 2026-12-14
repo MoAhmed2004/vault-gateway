@@ -15,6 +15,11 @@ Measured-run rules enforced here (AGENTS.md Rules 1, 3, 8):
 - Only the deterministic modes run (`eval`, `shadow_ingress_only`,
   `shadow_full_e2e`), and `enforce_no_dev_seed` refuses an L2 store that is or
   descends from the `bootstrap.jsonl` development seed (section 2.4).
+- Persistent response caching (Step 7A.1, audit H-3, IP-5, IP-8, RT-V5): E1, E2, E3 and E5 run with
+  `CACHE_ENABLED=true` over a persistent `CACHE_DB_PATH` the CLI passes in, so a repeat run replays
+  the stored target responses and verdicts. E4 never caches (`CACHE_ENABLED=false`, IP-8, section
+  2.1). A cache file is labelled with the upstream kind that filled it and is refused for the other,
+  so a stub reply can never be replayed as a live Groq response.
 - The telemetry sink is a single-writer `SQLiteTelemetrySink` in unbounded
   measured-run mode wrapped by `CollectingSink`; at the end of a run
   `produced == written + dropped + failed + lost` and `dropped == failed ==
@@ -33,7 +38,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 
-from app.config import Settings
+from app.config import REPO_ROOT, Settings
 from app.main import create_app, refuse_dev_seed
 from app.pipeline import GatewayRuntime
 from app.vector_store import BOOTSTRAP_LABEL
@@ -42,6 +47,10 @@ from contracts.records import RequestLogRecord, ShadowRecord
 from harness.stub_upstream import StubUpstream
 from telemetry.writer import SQLiteTelemetrySink
 
+CACHED_EXPERIMENTS = ("e1", "e2", "e3", "e5")  # IP-5, section 2.7, RT-V5
+UNCACHED_EXPERIMENTS = ("e4",)  # IP-8, section 2.1: every request runs every layer under load
+LIVE_CACHE_EXPERIMENTS = ("e2", "e3", "e5")  # a live Groq run needs the cache and the log archive (audit H-3)
+DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "cache"
 GATEWAY_BASE_URL = "http://gateway.test"  # the ASGI transport never resolves or connects
 GATEWAY_PATH = "/v1/chat"
 TRIAL_HEADER = "X-Trial-ID"
@@ -53,6 +62,47 @@ class MeasuredRunRefused(RuntimeError):
 
 class AccountingError(RuntimeError):
     """The telemetry accounting identity of Rule 1 failed at the end of a measured run."""
+
+
+# Persistent cache
+
+
+def default_cache_db(upstream: str, experiment: str) -> Path:
+    """The default persistent cache file: one per upstream kind, and per experiment for the stub.
+
+    The live cache is shared by E2, E3 and E5 on purpose (an identical C0 or C2 request is never paid twice).
+    A stub cache is per experiment because the E5 stub answers from the document and the others follow the marker.
+    """
+    if upstream == "groq":
+        return DEFAULT_CACHE_DIR / "harness_cache_groq.sqlite3"
+    return DEFAULT_CACHE_DIR / f"harness_cache_stub_{experiment}.sqlite3"
+
+
+def label_cache(path: Path, upstream: str) -> None:
+    """Record which upstream kind fills `path`; refuse a cache that another kind filled (stub versus groq).
+
+    The IP-5 response key holds the model id, the parameters and the messages, not the upstream kind, so a stub
+    cache replayed into a live run (or the reverse) would silently report invented text as a Groq response.
+    A cache file that exists without a label is refused for `groq`.
+    """
+    label = path.with_name(path.name + ".upstream")
+    if label.is_file():
+        found = label.read_text(encoding="ascii").strip()
+        if found != upstream:
+            raise MeasuredRunRefused(f"the cache {path} was filled by the {found!r} upstream and cannot serve {upstream!r} (IP-5)")
+        return
+    if path.is_file() and path.stat().st_size > 0 and upstream == "groq":
+        raise MeasuredRunRefused(f"the cache {path} has no upstream label and may hold stub responses: move it aside or name a new --cache-db")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    label.write_text(upstream + "\n", encoding="ascii")
+
+
+def is_inside(path: Path, parent: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(parent).resolve())
+    except ValueError:
+        return False
+    return True
 
 
 # Telemetry
@@ -249,6 +299,11 @@ class DefaultOpener:
     and needs `GROQ_API_KEY` (an explicit operator choice, never a test). `embedder`, `classifier` and `store` are
     injection points for tests; `store_for_fold(fold)` supplies the S2 fold's L2 store. Without them the app loads
     the real models and the store at `CHROMA_DB_PATH`.
+
+    `experiment` and `cache_db` carry the Step 7A.1 cache rules: a `cache_db` turns `CACHE_ENABLED` on over that
+    persistent file for E1, E2, E3 and E5, and E4 refuses any cache. A live `groq` run of E2, E3 or E5 is refused
+    unless the cache is on and lives outside `workdir`. Every `LOG_DB_PATH` handed out is kept in `log_paths`, so
+    the CLI can archive the server-side logs after the sinks are closed.
     """
 
     def __init__(
@@ -264,9 +319,13 @@ class DefaultOpener:
         store: Any | None = None,
         store_for_fold: Callable[[str], Any] | None = None,
         extra: Mapping[str, Any] | None = None,
+        experiment: str | None = None,
+        cache_db: Path | str | None = None,
     ) -> None:
         if upstream not in ("stub", "groq"):
             raise ValueError("upstream must be 'stub' or 'groq'")
+        if experiment in UNCACHED_EXPERIMENTS and upstream == "groq":
+            raise MeasuredRunRefused(f"{experiment} runs against the stub upstream only (section 2.1)")
         self.workdir = Path(workdir)
         self.upstream = upstream
         self.stub = stub or StubUpstream()
@@ -277,23 +336,43 @@ class DefaultOpener:
         self.store = store
         self.store_for_fold = store_for_fold
         self.extra = dict(extra or {})
+        self.experiment = experiment
+        self.cache_db = Path(cache_db) if cache_db is not None else None
+        self.log_paths: list[Path] = []
         self._count = 0
 
     def build_settings(self, spec: GatewaySpec) -> Settings:
         self._count += 1
+        cached = self.cache_db is not None and self.experiment not in UNCACHED_EXPERIMENTS
         values: dict[str, Any] = {
             "GATEWAY_MODE": spec.mode,
             "UPSTREAM_MODE": "stub" if self.upstream == "stub" else "groq",
             "ENABLE_RATE_LIMITING": False,
             "ENABLE_OUTPUT_SANITIZER": False,
-            "CACHE_ENABLED": False,
+            "CACHE_ENABLED": cached,
+            **({"CACHE_DB_PATH": self.cache_db} if cached else {}),
             "LOG_DB_PATH": self.workdir / "logs" / f"{spec.label}_{self._count}.db",
             **self.settings_overrides,
             **spec.overrides,
         }
         if not self.env_file:
             values["_env_file"] = None
-        return Settings(**values)
+        settings = Settings(**values)
+        self._check_cache_rules(settings)
+        self.log_paths.append(Path(settings.LOG_DB_PATH))
+        return settings
+
+    def _check_cache_rules(self, settings: Settings) -> None:
+        """E4 never caches; a live E2, E3 or E5 run needs a persistent cache; a cache file never crosses upstream kinds."""
+        if self.experiment in UNCACHED_EXPERIMENTS and settings.CACHE_ENABLED:
+            raise MeasuredRunRefused(f"CACHE_ENABLED is true: {self.experiment} never caches (IP-8, section 2.1)")
+        if self.upstream == "groq" and self.experiment in LIVE_CACHE_EXPERIMENTS:
+            if not (settings.CACHE_ENABLED and settings.CACHE_WRITES_ENABLED):
+                raise MeasuredRunRefused(f"a live {self.experiment} run needs CACHE_ENABLED and CACHE_WRITES_ENABLED (audit H-3, RT-V5)")
+            if is_inside(settings.CACHE_DB_PATH, self.workdir):
+                raise MeasuredRunRefused(f"CACHE_DB_PATH {settings.CACHE_DB_PATH} is inside the temporary work directory (audit H-3)")
+        if settings.CACHE_ENABLED:
+            label_cache(Path(settings.CACHE_DB_PATH), self.upstream)
 
     def __call__(self, spec: GatewaySpec) -> AbstractAsyncContextManager[GatewayHandle]:
         return self._open(spec)
