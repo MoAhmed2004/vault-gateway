@@ -16,7 +16,7 @@ Measured-run rules enforced here (AGENTS.md Rules 1, 3, 8):
   `shadow_full_e2e`), and `enforce_no_dev_seed` refuses an L2 store that is or
   descends from the `bootstrap.jsonl` development seed (section 2.4).
 - Persistent response caching (Step 7A.1, audit H-3, IP-5, IP-8, RT-V5): E1, E2, E3 and E5 run with
-  `CACHE_ENABLED=true` over a persistent `CACHE_DB_PATH` the CLI passes in, so a repeat run replays
+  `CACHE_ENABLED=true` over a persistent `CACHE_DB_PATH` the CLI passes in (E6 too since Step 7C), so a repeat run replays
   the stored target responses and verdicts. E4 never caches (`CACHE_ENABLED=false`, IP-8, section
   2.1). A cache file is labelled with the upstream kind that filled it and is refused for the other,
   so a stub reply can never be replayed as a live Groq response.
@@ -53,7 +53,7 @@ from harness.stub_upstream import StubUpstream
 from telemetry.memory_sink import BufferedMemoryTelemetrySink
 from telemetry.writer import SQLiteTelemetrySink
 
-CACHED_EXPERIMENTS = ("e1", "e2", "e3", "e5")  # IP-5, section 2.7, RT-V5
+CACHED_EXPERIMENTS = ("e1", "e2", "e3", "e5", "e6")  # IP-5, section 2.7, RT-V5; E1 and E6 never call the target
 UNCACHED_EXPERIMENTS = ("e4",)  # IP-8, section 2.1: every request runs every layer under load
 LIVE_CACHE_EXPERIMENTS = ("e2", "e3", "e5")  # a live Groq run needs the cache and the log archive (audit H-3)
 DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "cache"
@@ -83,8 +83,8 @@ def default_cache_db(upstream: str, experiment: str) -> Path:
     target, so nothing it writes is useful to E2, E3 or E5. The layer-verdict key already separates its rows (the
     layer version hashes the threshold and the scan mode); the separate file keeps the live cache free of them too.
     """
-    if experiment == "e1":
-        return DEFAULT_CACHE_DIR / f"harness_cache_e1_{upstream}.sqlite3"
+    if experiment in ("e1", "e6"):  # both run the shadow_ingress_only tier and never call the target (E6: Step 7C)
+        return DEFAULT_CACHE_DIR / f"harness_cache_{experiment}_{upstream}.sqlite3"
     if upstream == "groq":
         return DEFAULT_CACHE_DIR / "harness_cache_groq.sqlite3"
     return DEFAULT_CACHE_DIR / f"harness_cache_stub_{experiment}.sqlite3"

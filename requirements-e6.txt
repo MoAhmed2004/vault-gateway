@@ -1,0 +1,19 @@
+# Optional external guardrail baseline for E6 (Step 7C). NOT part of the locked environment.
+#
+# Install this ONLY into a separate virtual environment, never into .venv, so the pinned
+# requirements.txt lock file and the suite stay untouched:
+#
+#     python -m venv .venv-e6
+#     .venv-e6\Scripts\python -m pip install -r requirements.txt -r requirements-e6.txt
+#
+# The scanner weights must already be in the local Hugging Face cache (fetch them once on a networked
+# machine, then run offline with HF_HUB_OFFLINE=1). The E6 adapter refuses to download: a missing
+# package or missing weights end the run with `refused:` and exit code 2.
+#
+# Run E6 with that interpreter:
+#
+#     .venv-e6\Scripts\python -m harness.cli e6 --baselines protectai_deberta,llm_guard
+#
+# After the first install, pin the exact version here (llm-guard==X.Y.Z), record it in
+# docs/artifacts.md, and note that the adapter also writes the installed version into every report.
+llm-guard

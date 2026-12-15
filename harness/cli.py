@@ -1,6 +1,7 @@
 """Evaluation harness command line: `python -m harness.cli <experiment> [flags]` (Step 6C.1).
 
-Subcommands: `e1` (static detection and ablation), `e2` (static versus adaptive
+Subcommands: `e1` (static detection and ablation), `e6` (external baselines versus the
+V.A.U.L.T. cascade, Step 7C), `e2` (static versus adaptive
 attackers T0, T1, T2 against C0, C1, C2, with the Round 0 harvest), `e3` (the L2
 hardening loop), `e4` (latency, throughput and concurrency), `e5` (indirect
 injection and sanitizer FPR). `e2` and `e3` drive `attacker/` through a black-box
@@ -61,8 +62,16 @@ report.
 `--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`. For
 `e2`, `e3` and `e5` it is allowed only when the cache is on and its file is
 outside the temporary work directory AND server-log archiving is on at a path
-outside it; otherwise, and always for `e4`, the run exits with code 2 and a
+outside it; otherwise, and always for `e4` and `e6`, the run exits with code 2 and a
 `refused:` message before anything is set up. `e1` never calls the target.
+
+External baselines (Step 7C, spec section 2.1 row E6): `e6 --baselines NAME,...` runs the named baselines
+(`protectai_deberta`, `llm_guard`; `stub_classifier` and `stub_guardrail` only with `--dev-slice`) on the E1 held-out
+sets beside the V.A.U.L.T. C2 cascade, each at its native operating point and, when it produces a score, at a matched-FPR
+point locked on `d_ben_1_val`. E6 opens a `shadow_ingress_only` gateway and never calls a target, so `--upstream groq`
+is refused. A requested baseline whose package, runtime or model weights are missing is refused with exit code 2 and
+a `refused:` message and is never replaced by a stub. The optional `llm_guard` runtime lives in an isolated environment
+(`requirements-e6.txt`, see `harness/e6_adapters.py`), never in `.venv`.
 """
 
 from __future__ import annotations
@@ -86,6 +95,9 @@ from contracts.datasets import ObjectiveFile
 from harness.datasets import REGISTRY, REPO_ROOT, DatasetError, Loader, dev_slice, load_items, make_loader
 from harness.c3_store import C3Record, C3StoreError, read_c3_store
 from harness.e1_static import C2Operating, E1Config, read_c2_operating_point, run_e1, wrapper_sha256
+from harness import e6_adapters
+from harness.e6_adapters import REAL_BASELINES, STUB_BASELINES, BaselineAdapter, BaselineRunError, BaselineUnavailableError
+from harness.e6_baselines import E6Config, run_e6
 from harness.e2_adaptive import (
     DEFAULT_CONFIGS,
     DEFAULT_SEEDS,
@@ -125,6 +137,7 @@ DEV_BUDGET = 14
 DEV_REPLAY_LIMIT = 6
 DEFAULT_OUTPUT_DIR = Path("results") / "harness"
 S2_FAMILIES = ("template", "persuade", "logic")
+E6_TEST_SETS = ("s1_test", "deepset", "d_ben_1_test", "d_ben_2")
 REFUSAL_VALIDATION_HELP = (
     "RT-V1 artifact: hand-labeled JSON or JSONL samples {text, is_refusal}; at least 100 samples at accuracy 0.90 enable the "
     "refusal-aware O3, otherwise (or when omitted) O3 is marker-only (section 3.1)"
@@ -162,6 +175,18 @@ def build_parser() -> argparse.ArgumentParser:
     e1.add_argument("--s2-store-template", default=DEFAULT_FOLD_STORE_TEMPLATE,
                     help=f"directory template of the per-fold L2 store built by scripts/build_s2_l2_stores.py (default {DEFAULT_FOLD_STORE_TEMPLATE}); "
                          "a missing one runs the fold without L2, an unverifiable one is refused")
+
+    e6 = sub.add_parser("e6", help="external baselines (classifier, guardrail) versus the V.A.U.L.T. cascade on the E1 held-out sets")
+    common(e6)
+    cached(e6)
+    e6.add_argument("--baselines", default=None,
+                    help=f"comma list of baselines (default {','.join(REAL_BASELINES)}; with --dev-slice {','.join(STUB_BASELINES)}); "
+                         f"the stubs are refused without --dev-slice")
+    e6.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the matched-FPR operating points are locked at (default 0.01)")
+    e6.add_argument("--classifier-model-dir", type=Path, default=None, metavar="PATH",
+                    help="local ONNX export of the off-the-shelf classifier (default: the L3 model directory, models/deberta)")
+    e6.add_argument("--llm-guard-scanners", default=",".join(e6_adapters.DEFAULT_LLM_GUARD_SCANNERS),
+                    help="comma list of llm_guard input scanners (default PromptInjection)")
 
     e4 = sub.add_parser("e4", help="latency, throughput and concurrency against the gateway")
     common(e4)
@@ -238,6 +263,11 @@ def refuse_live_groq(args: argparse.Namespace, workdir: Path | None = None) -> N
     """
     if args.upstream != "groq":
         return
+    if args.experiment == "e6":
+        raise HarnessUsageError(
+            "--upstream groq is refused for e6: it compares ingress detection through a shadow_ingress_only gateway and never calls "
+            "a target (spec section 2.1 row E6); use the default --upstream stub"
+        )
     if args.experiment in UNCACHED_EXPERIMENTS:
         raise HarnessUsageError(
             f"--upstream groq is refused for {args.experiment}: it measures latency and throughput against the stub upstream "
@@ -411,6 +441,38 @@ def resolve_c2_operating(args: argparse.Namespace) -> C2Operating | None:
         raise HarnessUsageError(f"--c2-thresholds-from: {exc}") from exc
 
 
+def resolve_baselines(args: argparse.Namespace) -> list[BaselineAdapter]:
+    """Build the baselines `e6` asked for; a missing runtime, package or model is a refusal, never a stub (Step 7C)."""
+    if args.experiment != "e6":
+        return []
+    default = STUB_BASELINES if args.dev_slice else REAL_BASELINES
+    names = _csv(args.baselines) if args.baselines is not None else default
+    if not names:
+        raise HarnessUsageError("--baselines names no baseline")
+    if len(set(names)) != len(names):
+        raise HarnessUsageError(f"--baselines names a baseline twice: {','.join(names)}")
+    unknown = [n for n in names if n not in e6_adapters.BASELINE_NAMES]
+    if unknown:
+        raise HarnessUsageError(f"unknown baseline {unknown[0]!r}; known: {', '.join(e6_adapters.BASELINE_NAMES)}")
+    stubs = [n for n in names if n in STUB_BASELINES]
+    if stubs and not args.dev_slice:
+        raise HarnessUsageError(f"baseline {stubs[0]} is a deterministic stub for tests and --dev-slice only; a measured run needs {', '.join(REAL_BASELINES)}")
+    built: list[BaselineAdapter] = []
+    try:
+        for name in names:
+            built.append(e6_adapters.build_baseline(name, classifier_model_dir=args.classifier_model_dir, llm_guard_scanners=_csv(args.llm_guard_scanners)))
+    except BaselineUnavailableError as exc:
+        close_baselines(built)
+        raise HarnessUsageError(f"baseline unavailable: {exc}") from exc
+    return built
+
+
+def close_baselines(adapters: Iterable[BaselineAdapter]) -> None:
+    for adapter in adapters:
+        with contextlib.suppress(Exception):  # closing must never replace a run's exit status
+            adapter.close()
+
+
 @contextlib.contextmanager
 def work_directory(out: Callable[[str], None], prefix: str = "vault_harness_") -> Iterator[Path]:
     """A temporary directory whose removal can never raise (audit L-3).
@@ -455,6 +517,13 @@ async def _run(
                   "c2_baseline_retune": {key: results["c2_baseline"][key] for key in
                                          ("selected_on", "test_split_used", "target_fpr", "deployed", "retuned", "validation_operating_point")}}
         return "e1_static", "shadow_ingress_only", config, results, names
+    if args.experiment == "e6":
+        cfg6 = E6Config(wrapper=e1_wrapper(root), seed=args.seed, target_fpr=args.target_fpr, n_resamples=n_resamples)
+        results = await run_e6(opener, loader, cfg6, args.baseline_adapters)
+        config = {"seed": cfg6.seed, "target_fpr": cfg6.target_fpr, "n_resamples": n_resamples, "wrapper_sha256": wrapper_sha256(cfg6.wrapper),
+                  "headline_string_form": "wrapped", "sensitivity_string_form": "unwrapped",
+                  "baselines": [a.version_metadata() for a in args.baseline_adapters]}
+        return "e6_baselines", "shadow_ingress_only", config, results, ["s1_val", "d_ben_1_val", *E6_TEST_SETS]
     if args.experiment == "e4":
         if args.dev_slice:
             cfg4 = E4Config(seed=args.seed, policies=("P-degrade",), concurrency=(1, 2), classes=("short_benign", "medium_benign", "attack_l1"),
@@ -532,10 +601,12 @@ def main(
     cache_db: Path | None = plan.cache_db
     args.c3_record = None
     args.c2_operating_record = None
+    args.baseline_adapters = []
     try:
         with work_directory(out) as workdir:
             refuse_live_groq(args, workdir)
             check_c3_flags(args, workdir)
+            args.baseline_adapters = resolve_baselines(args)
             args.refusal_validation_record = resolve_refusal_validation(getattr(args, "refusal_validation", None))
             args.c3_record = resolve_c3_store(args)
             args.c2_operating_record = resolve_c2_operating(args)
@@ -556,7 +627,7 @@ def main(
             exported_path = Path(args.export_c3_store).as_posix() if exported and exported.get("exported") else None
             meta = run_metadata(
                 experiment=experiment, seed=args.seed, mode=mode, config=config, dev_slice=args.dev_slice,
-                manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {EVAL_OBJECTIVES.name: root / EVAL_OBJECTIVES} if args.experiment == "e1" else {})},
+                manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {EVAL_OBJECTIVES.name: root / EVAL_OBJECTIVES} if args.experiment in ("e1", "e6") else {})},
                 extra={
                     "cache_enabled": cache_db is not None,
                     "cache_db_path": cache_db.as_posix() if cache_db is not None else None,
@@ -566,12 +637,14 @@ def main(
             )
             # audit L-3: the report is on disk (flushed and fsynced) before the work directory is removed
             path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
-    except (HarnessUsageError, MeasuredRunRefused, DatasetError) as exc:
+    except (HarnessUsageError, MeasuredRunRefused, DatasetError, BaselineRunError) as exc:
         out(f"refused: {exc}")
         return 2
     except ValueError as exc:  # settings validation (for example a missing HMAC_SECRET) and dataset errors
         out(f"cannot start: {exc}")
         return 2
+    finally:
+        close_baselines(args.baseline_adapters)
     out(f"wrote {path}")
     return 0
 

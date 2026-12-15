@@ -1010,7 +1010,7 @@ Closes audit findings B-1 to B-5, F-1 to F-4, F-7 to F-11 and Pre-Live item 5 be
 ### Open items (not hidden)
 
 - No run on the real datasets or against Groq has been made; the per-fold stores, the sidecar and the C3 store were exercised with a fake embedder and synthetic or random vectors. The Pre-Live-Groq Operational Checklist in `AGENTS.md` lists what an operator must do before the first live run.
-- The Step 7A.3 and 7A.4b working tree is uncommitted, so the review of these changes comes before the commit and push.
+- Step 7A.3 and Step 7A.4b are committed (`c34a888`, `feat(step-7a3-7a4b)`), so they are part of `HEAD`; the earlier note that they were still uncommitted is stale and is corrected in Step 7C.
 
 ## [Unreleased] - Step 7B (local pre-live preparation: real S2 fold stores and stub dev-slice check)
 
@@ -1021,3 +1021,58 @@ Completes Pre-Live-Groq checklist items 1 and 2 of `AGENTS.md` (items 2 and 3 of
 - Stated limit: on the stub dev slice Round 0 yielded no bypass (also with `--budget 60`), so E3 step (c) was `skipped` with the reason "Round 0 produced no bypass to insert" and no `dropped_heldout_family_bypasses` was recorded. The drop path remains covered by `tests/test_h2_fold_stores.py` only; the first real evidence of it needs a run with bypasses.
 - `docs/artifacts.md` digest check: all 65 digests outside the Superseded Hashes table match the files or stores on disk (59 existing, 6 new), none edited.
 - Still open: a real RT-V1 file of at least 100 balanced human-labelled responses, the Groq Model Probe with failover off, and the live runs and E6 baselines.
+
+## [Unreleased] - Step 7C (E6 external baselines: runner, adapters, CLI wiring and tests)
+
+Adds the E6 code of spec section 2.1 (row E6). `contracts/`, `app/`, `telemetry/`, `attacker/` and `docs/PROTOCOL_V1_ADDENDUM.md` are untouched, `SCHEMA_VERSION` stays 2, no package is installed or changed in `.venv`, no Groq or network call is made, and nothing is committed.
+
+### What the spec fixes, and what it does not
+
+- Section 2.1 row E6 names three arms: no gateway (C0 with the same defensive system prompt), "an off-the-shelf prompt-injection classifier" and "at least one established guardrail or scanner (for example NeMo Guardrails or LLM Guard scanners)". Section 4 lists "Choice of baseline tools for E6" as open and section 5.4 allows cutting "extra baselines beyond one in E6".
+- The row's "Protocol in section 3.6" points at the E3 hardening loop, which holds no baseline protocol. The datasets, operating-point rule and tests below are therefore [Project Decision, extends section 2.1 row E6], built from sections 2.3, 2.5 and 2.6 and from the E1 runner. The spec has no adaptive E6 evaluation, so `attacker/` is not used. The C0 arm needs target responses and stays an E2 result; the E6 report names it and holds no number for it.
+
+### Adapters (`harness/e6_adapters.py`)
+
+- `BaselineAdapter` (name, kind, `produces_score`, `is_stub`, `version_metadata()`, timed `evaluate(text)` returning the native decision, the raw score or None, and the latency, `run_facts()`, `close()`), `BaselineUnavailableError` and `BaselineRunError`.
+- `protectai_deberta`: the pinned ProtectAI DeBERTa-v3 prompt-injection v2 ONNX export already in `models/deberta` (digest checked against `docs/artifacts.md` and reported), run as shipped (whole prompt, first 512 tokens by prefix truncation, positive at probability 0.5) through the existing onnxruntime wrapper. There is no download path, so it is offline by construction. Same weights as L3, so it measures what windows, the decoded view, L1 and L2 add to that classifier.
+- `llm_guard`: LLM Guard input scanners through `scan_prompt`, lazy import, `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` set while it builds and runs, decision-only (scanner thresholds are internal, so no matched-FPR point). NeMo Guardrails was not chosen because its rails call an LLM at run time. Written without the package installed: tested against a fake module only.
+- `stub_classifier` and `stub_guardrail`: deterministic, offline, for tests and `--dev-slice`; the CLI refuses them outside `--dev-slice`.
+- Isolated setup, never `.venv`: `requirements-e6.txt` and `.venv-e6/` (git-ignored). `.venv` has `onnxruntime`, `tokenizers` and `numpy` but no `torch`, `transformers`, `llm-guard` or `nemoguardrails`.
+
+### Runner (`harness/e6_baselines.py`)
+
+- Validation first: `s1_val` and `d_ben_1_val` (unwrapped) through the V.A.U.L.T. C2 cascade (`shadow_ingress_only`, zero target calls) and every baseline; then the V.A.U.L.T. thresholds (`retune_c2_baseline`) and each score baseline's matched-FPR threshold (`calibrate_matched_fpr`) are locked on `d_ben_1_val` only; only then are `s1_test`, `deepset`, `d_ben_1_test` and `d_ben_2` loaded, scored wrapped (headline) and raw (`unwrapped_sensitivity`). `provenance.events` proves the order.
+- Operating points: every baseline at its native point (compared with the V.A.U.L.T. deployed thresholds); a score baseline also at the matched-FPR point (compared with the V.A.U.L.T. `d_ben_1_val` lock at the same target FPR). A decision-only baseline reports no matched point and says so.
+- Statistics: recall with a seeded base-query cluster bootstrap interval (primary) and Wilson (secondary); FPR with Wilson and Clopper-Pearson; balanced precision, recall, FPR, F1, precision at stated prevalences; ROC-AUC and PR-AUC; exact paired McNemar against V.A.U.L.T. on identical items with Holm inside two families (`primary`: one pooled balanced test per baseline at the matched point, native for a decision-only baseline; `exploratory`: the rest); paired cluster-bootstrap differences; latency p50, p95 and p99 with a bootstrap interval of the median in `timing` (stub latency is flagged as not production latency).
+- Items the gateway refused or faulted on are left out of every system's rates for that set and counted.
+
+### CLI (`harness/cli.py`) and gateway (`harness/gateway.py`)
+
+- `python -m harness.cli e6 [--baselines ...] [--target-fpr] [--classifier-model-dir] [--llm-guard-scanners]` plus the common flags. Default baselines: `protectai_deberta,llm_guard`; with `--dev-slice`: the two stubs.
+- Refused with exit code 2 and `refused:` before any setup: `--upstream groq` (E6 never calls a target), a stub outside `--dev-slice`, an unknown or repeated name, and any requested baseline whose package, runtime or weights are missing (never replaced by a stub; a missing one stops the whole run). A baseline fault on an item stops the run with `refused:` and no report.
+- Persistent cache (`harness_cache_e6_<upstream>.sqlite3`, labelled), log archive, `results_sha256` (excludes `timing`), the report written and fsynced before `work_directory` removes the temporary directory (L-3), and baselines closed in a `finally`. `harness/gateway.py` only adds `e6` to `CACHED_EXPERIMENTS` and to the E1-style default cache name.
+
+### Tests and checks
+
+- `tests/test_harness_e6.py` (34 tests at Step 7C, 36 after Step 7C.1): adapters and fail-closed construction, calibration on validation only (a test-side change leaves every threshold identical, a validation-side change moves it, a test partition in a validation slot is refused), the order of events, native and matched points, McNemar and Holm values worked out by hand, seeded bootstrap, common items, `results_sha256` repeat, the CLI end to end on `--dev-slice`, report before cleanup, the cleanup-failure warning, every refusal path, adapter closing, and the package boundary (no `attacker`, `scripts`, `torch`, `transformers`, `llm_guard`, `nemoguardrails` import).
+- Real check outside pytest: the `protectai_deberta` adapter ran on the local `models/deberta` export (model SHA-256 equals the pinned L3 digest; an injection phrase scored 1.0, a benign one 0.0, a 900-word text was truncated to 512 tokens). `python -m harness.cli e6 --dev-slice --upstream stub` ran on the real gateway with the stub baselines, report, log directory and cache outside the repository (deleted afterwards): exit 0, `results_sha256` verified, `target_calls` 0, events in the expected order.
+- Gates: `python scripts/ps5_lint.py` exit 0; `python scripts/build_step6b_assets.py --verify` exit 0; `python -m pytest -v`: 3,667 passed at Step 7C (3,669 after Step 7C.1), 1 skipped (the existing UDP `sendmsg` platform skip), 0 failed; `python -m pytest -W error`: exit 0, 3,667 passed at Step 7C (3,669 after Step 7C.1), 1 skipped, 0 warnings; `git diff protocol-v1 -- contracts/` and `git diff protocol-v1 -- docs/PROTOCOL_V1_ADDENDUM.md` are empty.
+
+### Open items (not hidden)
+
+- No real E6 run has been made: `llm-guard` and its model weights are not installed, and no `--dev-slice` number is a result. The real run needs `.venv-e6` and cached scanner weights first; the exact `llm-guard` version is pinned after that install and recorded in `docs/artifacts.md`.
+- The `llm_guard` adapter has never run against the real package. Its call pattern (`scan_prompt(scanners, prompt)`, `llm_guard.input_scanners.<Name>()`) follows the public API and must be confirmed on the first real run.
+- The first Step 7C design calibrated on unwrapped validation strings but made the wrapped test strings the headline; the dev-slice smoke showed why that was wrong, and Step 7C.1 below changes it.
+- No adaptive E6 evaluation and no C0 number: see above.
+- Everything in the Step 7C working tree is uncommitted, so the review comes before the commit and push.
+
+## [Unreleased] - Step 7C.1 (E6 headline view: unwrapped; O3-wrapped as `wrapped_sensitivity`)
+
+A methodological fix to the Step 7C working tree before it is committed. `contracts/`, `docs/PROTOCOL_V1_ADDENDUM.md`, `app/`, `telemetry/` and `attacker/` untouched; no Groq call; no package installed; nothing committed.
+
+- [Project Decision, Step 7C.1, supersedes the Step 7C headline choice]: E6 evaluates the held-out test sets as raw text for its headline (recall, FPR, F1, AUC, cluster-bootstrap intervals with Wilson and Clopper-Pearson beside them, and the paired McNemar and Holm rows against V.A.U.L.T. at the native and the matched-FPR points). The O3 marker-instruction wrapped strings are scored too and reported under `wrapped_sensitivity` (the same blocks, plus `wrapped_minus_unwrapped` per system, wrapped rate minus the headline rate).
+- Why: E6 makes no target call (`target_calls` 0, `--upstream groq` refused), so unlike E1 there is no end-to-end O3 marker ASR for the wrapper to line up with (section 3.1); the external baselines are built for raw user prompts; and the real-gateway dev-slice check of Step 7C showed a wrapped benign FPR of 75 percent against 0 percent unwrapped (`d_ben_1_test`, V.A.U.L.T. C2 at the deployed thresholds), with thresholds calibrated on unwrapped `d_ben_1_val`. The headline now shares the calibration distribution.
+- Unchanged: calibration only on unwrapped `d_ben_1_val`, locked before any test set is scored. `provenance.events` now reads `lock_thresholds`, `lock_baseline_thresholds`, then per test set `load`, `score` (unwrapped) and `score_wrapped`. The report key `unwrapped_sensitivity` is gone; `headline` is the unwrapped view. Latency is taken from the headline pass.
+- Dev-slice check (real gateway, stub baselines, output outside the repository and deleted; 12 items per set, a smoke check and not a result), `d_ben_1_test` FPR unwrapped versus wrapped: V.A.U.L.T. C2 deployed 0.00 versus 0.75, V.A.U.L.T. C2 locked 0.50 versus 0.92, `stub_classifier` matched 0.08 versus 0.00, native 0.00 versus 0.00, `stub_guardrail` 0.00 versus 0.00. The stub numbers depend only on the stub trigger words. The V.A.U.L.T. locked FPR of 0.50 on a 12-item slice is a small-sample artifact of locking on a 12-item validation set, and is not a claim about the full run.
+- Tests: `tests/test_harness_e6.py` now has 36 tests (headline unwrapped, `wrapped_sensitivity` present, `wrapped_minus_unwrapped` recomputed from the two views, event order with both locks first, a wrapper that adds a trigger moves only the wrapped view, every earlier hygiene, statistics, refusal, L-3 and boundary test).
+- Gates after the last doc edit: `python -m pytest -v` 3,669 passed, 1 skipped, 0 failed; `-W error` exit 0 with the same counts and 0 warnings; PS-5 lint, `build_step6b_assets.py --verify` and both protocol-v1 diffs clean.
