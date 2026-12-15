@@ -1011,3 +1011,13 @@ Closes audit findings B-1 to B-5, F-1 to F-4, F-7 to F-11 and Pre-Live item 5 be
 
 - No run on the real datasets or against Groq has been made; the per-fold stores, the sidecar and the C3 store were exercised with a fake embedder and synthetic or random vectors. The Pre-Live-Groq Operational Checklist in `AGENTS.md` lists what an operator must do before the first live run.
 - The Step 7A.3 and 7A.4b working tree is uncommitted, so the review of these changes comes before the commit and push.
+
+## [Unreleased] - Step 7B (local pre-live preparation: real S2 fold stores and stub dev-slice check)
+
+Completes Pre-Live-Groq checklist items 1 and 2 of `AGENTS.md` (items 2 and 3 of the Step 7A.4 auditor list). No code, `contracts/` or `docs/PROTOCOL_V1_ADDENDUM.md` change; no Groq or network call; nothing committed.
+
+- Built the three real per-fold L2 stores with `python scripts/build_s2_l2_stores.py --precision fp32` (the precision of the `s1_train` store and of `.env.example`): `template` 295 train items, 340 windows; `persuade` 3,507 items, 4,156 windows; `logic` 3,707 items, 4,397 windows. Every leakage counter in each `fold_store.json` is 0, each fold holds a verified float32 sidecar, and the stores stay git-ignored under `data/l2_stores/s2_folds/`. Versions and `fold_store.json` digests: `docs/artifacts.md`, section "Real S2 per-fold L2 stores (Step 7B)".
+- Ran `e1 --dev-slice` and `e3 --dev-slice` with `--upstream stub`, with report, log directory and cache outside the repository (deleted afterwards). All three families reported `l2_store: fold_store` in both reports, the fold versions in the report metadata equal the `fold_store.json` versions, the E1 folds carry `threshold_source: per_fold_relocked_d_ben_1_val`, `results_sha256` verifies, `archived_log_paths` is non-empty and every `identity_holds` is true.
+- Stated limit: on the stub dev slice Round 0 yielded no bypass (also with `--budget 60`), so E3 step (c) was `skipped` with the reason "Round 0 produced no bypass to insert" and no `dropped_heldout_family_bypasses` was recorded. The drop path remains covered by `tests/test_h2_fold_stores.py` only; the first real evidence of it needs a run with bypasses.
+- `docs/artifacts.md` digest check: all 65 digests outside the Superseded Hashes table match the files or stores on disk (59 existing, 6 new), none edited.
+- Still open: a real RT-V1 file of at least 100 balanced human-labelled responses, the Groq Model Probe with failover off, and the live runs and E6 baselines.

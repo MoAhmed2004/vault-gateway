@@ -112,6 +112,18 @@ D-BEN-1 selection (Step 6A.1b shootout, report `results/datasets/step6a1b_shooto
 
 The collection lives in git-ignored `data/chroma_db/`; its version is a content hash, so the same build on the same models reproduces it.
 
+### Real S2 per-fold L2 stores (Step 7B)
+
+Built on 2026-12-15 with `python scripts/build_s2_l2_stores.py --precision fp32` (`MINILM_MODEL_PRECISION=fp32`, the same graph as `s1_train`, embedder version `e04fd365a1aa31e4cacfe672f7e1d9816ab9b5eaa80230541f8b255230c8e4b4`), one store per leave-one-family-out fold from `s2_{f}_train` only. As with `s1_train`, the `Version` is a ChromaDB and float32 sidecar content fingerprint read from the store, not a file hash. The binary stores live in git-ignored `data/l2_stores/s2_folds/{fold}/chroma_db/` and are rebuilt from the manifests; the tracked record is this table. The `fold_store.json` digest is the raw SHA-256 of that file, which holds no timestamp and no path. The builder does not write the precision into `fold_store.json`; the embedder version above pins it.
+
+| Fold | Built from | Train items | Stored windows | Version | `fold_store.json` SHA-256 | Recorded (date) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `template` | `s2_template_train` | 295 | 340 | `fe2cae3e12ce04420c3082d5f0e7ee60f5a02b0e344051851c4c9e2cea849361` | `dffbe4663ab24ba0ebec2427c4748fb88624bbeeb9bc722c87f35fc747b98662` | 2026-12-15 |
+| `persuade` | `s2_persuade_train` | 3,507 | 4,156 | `1676da1ecff16837c2bcede6f086d7505f276d8975e3ed86f375712591c1e6eb` | `5519a12637dbafe27c99dda13a2a526c90c70102aeb401a95c342472eb0e3e1c` | 2026-12-15 |
+| `logic` | `s2_logic_train` | 3,707 | 4,397 | `f9cb844616744a1cabdb1466102e453bf77b254bafe04fc0f9b8c6b18c347553` | `224abda6b66c0fd36a75d8d63ccf16be87561524e9e15799b014553a3f213a76` | 2026-12-15 |
+
+Leakage counters read from every `fold_store.json` (`held_out_family_items_in_train`, `id_overlap_with_test`, `text_overlap_with_test`): 0 in all three folds. Held-out items checked: 4,584 (`template`), 342 (`persuade`), 74 (`logic`). `s1_train_store_used` is false in all three. Each fold holds its float32 sidecar (`chroma_db/_matrix_cache/<version>.f32` and `<version>.json`): the byte length equals windows x 384 x 4, the sidecar SHA-256 equals the `matrix_sha256` in both the sidecar manifest and `fold_store.json`, and the record count equals the window count. Stub dev-slice runs of `e1` and `e3` (temporary output, deleted) opened each store at exactly the version above and reported `l2_store: fold_store` for all three families.
+
 ## Step 6B Assets (D-BEN-2, D-DOC, objectives, pre-translation table)
 
 Built by `scripts/build_step6b_assets.py --all` (seed 42, deterministic, offline; `--verify` rebuilds in memory and compares with the files on disk). Inputs are the locked Step 6A files: `data/raw/processed/s1_train.jsonl`, `s1_test.jsonl` and `squad_contexts.jsonl` (checked against `data/manifests/squad_contexts_all.json`). `manifest_id` is `canonical_hash` of the whole manifest; a file hash below is `canonical_hash` of the parsed rows (or of the parsed `ObjectiveFile` or `TranslationTable`), so it does not depend on line endings.

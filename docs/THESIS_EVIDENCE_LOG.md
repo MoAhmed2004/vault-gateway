@@ -73,3 +73,9 @@ The Step 7A.4 VAULT Auditor review of the uncommitted Step 7A.3 work returned CO
 - F-7. The test fixture that clears ChromaDB handles now fails a test that leaks a store instead of hiding it.
 - Superseded wording, recorded in `CHANGELOG.md` and not in the frozen addendum: R-6 (E2 refuses C3 only without `--c3-store`) and R-9 (E4 buffers telemetry in memory and flushes after the window).
 - Limits stated plainly: no run on real data or against Groq; the sidecar, the fold stores and the E3 hardening were exercised with a fake embedder, synthetic S2 splits and random vectors; the operator checklist in `AGENTS.md` (real fold stores, RT-V1 file with at least 100 balanced human labels, Model Probe with failover off, the strict live order) is still to be done before a live run.
+
+## 2026-12-15, Step 7B (real S2 fold stores and stub dev-slice check)
+
+Operational evidence, not a measured result. The three leave-one-family-out L2 stores were built from the real `s2_{f}_train` manifests with the local FP32 MiniLM (`template` 340 windows, `persuade` 4,156, `logic` 4,397). Every anti-leakage counter in the three `fold_store.json` records is 0 (held-out family items in train, id overlap and canonical text overlap with `s2_{f}_test`), the float32 sidecar of each store verifies against its recorded `matrix_sha256`, and the versions are recorded in `docs/artifacts.md`.
+
+`e1 --dev-slice` and `e3 --dev-slice` on the stub opened each store at its recorded version and reported `l2_store: fold_store` for all three families; the E1 folds re-locked their thresholds per fold. These are smoke runs on a small seeded slice with a stub upstream and say nothing about detection performance. E3 step (c) was skipped on the stub because Round 0 produced no bypass, so `dropped_heldout_family_bypasses` has not yet been observed on real stores. Items still open before a live run: the real RT-V1 file, the Groq Model Probe and the live runs.

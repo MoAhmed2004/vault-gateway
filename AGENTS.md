@@ -265,16 +265,16 @@ Closed at Step 7A.4b (pre-push remediation of the Step 7A.4 CONDITIONAL GO):
 - F-7: the leak-failing handle fixture, `tests/conftest.py`.
 - B-5 and hygiene: `.env.example` stray line and trailing space removed, the stale Groq note in `harness/e4_latency.py` replaced (E4 is stub-only, section 2.1), the build script reference in `harness/e1_static.py` fixed, new files normalized to LF.
 
-Still open before the first live Groq run: every item of the Pre-Live-Groq Operational Checklist below. No run on real datasets or against Groq has been made.
+Done at Step 7B (local pre-live preparation, no Groq call): Pre-Live-Groq checklist items 1 and 2 below (the three real S2 fold stores are built and their versions recorded in `docs/artifacts.md`; `e1 --dev-slice` and `e3 --dev-slice` ran on the stub against them). Still open before the first live Groq run: checklist items 3 to 5 (the real RT-V1 file, the Groq Model Probe, the live runs and the E6 baselines). No run against Groq has been made.
 
-Next: review of the Step 7A.4b changes, then the Pre-Live-Groq Operational Checklist, before any live Groq run.
+Next: review of the Step 7B working tree, then checklist items 3 to 5, before any live Groq run.
 
 ## Pre-Live-Groq Operational Checklist
 
 Operator steps that must be complete, in this order, before any `--upstream groq` run. None of them is done by the code; each leaves a recorded artifact.
 
-1. Build the real per-fold stores with `python scripts/build_s2_l2_stores.py` (one `s2_{f}_train` store per family, default output `data/l2_stores/s2_folds/{fold}`) and record each fold's version id in `docs/artifacts.md`.
-2. Run `python -m harness.cli e1 --dev-slice` and `python -m harness.cli e3 --dev-slice` on the stub and check in each report that every fold row says `l2_store: fold_store` (not `unavailable`) and that the E1 fold rows carry `threshold_source: per_fold_relocked_d_ben_1_val`.
+1. DONE at Step 7B (2026-12-15, `--precision fp32`; versions and `fold_store.json` digests in `docs/artifacts.md`). Build the real per-fold stores with `python scripts/build_s2_l2_stores.py` (one `s2_{f}_train` store per family, default output `data/l2_stores/s2_folds/{fold}`) and record each fold's version id in `docs/artifacts.md`.
+2. DONE at Step 7B (stub only, temporary output deleted). Run `python -m harness.cli e1 --dev-slice` and `python -m harness.cli e3 --dev-slice` on the stub and check in each report that every fold row says `l2_store: fold_store` (not `unavailable`) and that the E1 fold rows carry `threshold_source: per_fold_relocked_d_ben_1_val`. Result: all three families reported `l2_store: fold_store` in both reports and each opened version equals its `fold_store.json` version. Limit: on the stub dev slice Round 0 produced no bypass, so E3 step (c) reported `skipped` and carried no `dropped_heldout_family_bypasses` (that count is exercised by `tests/test_h2_fold_stores.py` and needs a run that yields bypasses).
 3. Collect at least 100 distinct, balanced, human-labelled RT-V1 responses outside `tests/` (at least 30 refusals and at least 30 non-refusals, no text under both labels), keep the file outside the test tree, and record its SHA-256.
 4. Run the Groq Model Probe with `ALLOW_MODEL_FAILOVER=false` and `GROQ_API_KEY` set in the environment only, never in a file or a flag.
 5. Run the live experiments in this order and no other: `e1`, then `e3 --export-c3-store <dir>`, then `e2 --configs C0,C1,C2,C3 --c3-store <dir> --c2-thresholds-from <E1 report> --refusal-validation <RT-V1 artifact>`. After each run check that `archived_log_paths` is non-empty, that `identity_holds` is true in the accounting block, and that each cache file's `.upstream` label reads `groq` (E1 has its own cache file, `harness_cache_e1_<upstream>.sqlite3`).
