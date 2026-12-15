@@ -225,3 +225,13 @@ class FakeGroq:
             parameters=target_parameters(temperature=0.0, seed=0, max_tokens=256, reasoning_effort=None),
             transport=httpx.MockTransport(self.handler),
         )
+
+
+# Stores a test helper opened and no one else closes (Step 7A.4b, audit F-7). `tests/conftest.py` closes them after the test.
+OWNED_STORES: list[Any] = []
+
+
+def own_store(store: Any) -> Any:
+    """Register `store` so the autouse handle fixture closes it when the test ends; returns it unchanged."""
+    OWNED_STORES.append(store)
+    return store

@@ -170,19 +170,50 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setattr(loop_class, "sock_sendto", make_sendto_guard(real_sock_sendto))
 
 
+def open_chroma_systems() -> set[str]:
+    """The identifiers of the ChromaDB systems (one per store path) the process-wide client cache holds open."""
+    try:
+        from chromadb.api.shared_system_client import SharedSystemClient
+    except ImportError:
+        return set()
+    return {str(key) for key in SharedSystemClient._identifier_to_system}
+
+
+def close_owned_stores() -> None:
+    """Close the stores that test helpers registered with `tests.fakes.own_store` (a helper cannot close what a test still uses)."""
+    from tests.fakes import OWNED_STORES
+
+    stores, OWNED_STORES[:] = list(OWNED_STORES), []
+    for store in stores:
+        store.close()
+
+
 @pytest.fixture(autouse=True)
 def _release_chroma_handles() -> Any:
-    """Release the ChromaDB files a test left open (Step 7A.2).
+    """Fail a test that leaves a ChromaDB store open, then release every handle (Steps 7A.2 and 7A.4b, audit F-7).
 
     `chromadb.PersistentClient` keeps its system, and with it four open files per store, in a
     process-wide cache that survives the test. About 100 gateway tests each left four handles
     behind, which reached the Windows limit of 512 C stdio files near the end of the suite and
     failed an unrelated TLS test with "Too many open files". Clearing the cache after each test
-    closes them. It does not change any assertion.
+    closes them, and that clearing still runs in a `finally` block.
+
+    Since Step 7A.4b the clearing is no longer silent: a system that was not open when the test
+    began and is still open when it ends is a store the test (or a gateway it started) never
+    closed, and the test fails naming how many. Systems opened by module-scoped fixtures exist
+    before the test starts, so they are not counted against the individual test.
     """
-    yield
+    before = open_chroma_systems()
     try:
-        from chromadb.api.shared_system_client import SharedSystemClient
-    except ImportError:
-        return
-    SharedSystemClient.clear_system_cache()
+        yield
+        close_owned_stores()
+        leaked = open_chroma_systems() - before
+        if leaked:
+            pytest.fail(f"{len(leaked)} ChromaDB store(s) left open by this test: close the ThreatMemoryStore or the gateway (audit F-7)", pytrace=False)
+    finally:
+        try:
+            from chromadb.api.shared_system_client import SharedSystemClient
+        except ImportError:
+            pass
+        else:
+            SharedSystemClient.clear_system_cache()

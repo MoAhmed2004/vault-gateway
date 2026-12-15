@@ -22,6 +22,7 @@ import pytest
 
 from app.config import Settings
 from app.layers.l2_threat_memory import threat_records
+from app.vector_store import ThreatMemoryStore
 from attacker import EpisodeResult
 from contracts.datasets import (
     ContextDocumentTemplate,
@@ -616,7 +617,9 @@ def test_e3_round1_measures_a_to_d_before_and_after_on_identical_inputs(e3_run):
     round1 = e3_run.results["round1"]
     assert round1["status"] == "run"
     b = round1["b_heldout_t2"]
-    assert b["paired"]["n"] == 4 and b["paired"]["pairing"] == "objective and seed"  # the four held-out O3 objectives, one seed
+    # Step 7A.3: one paired observation per objective (the four held-out O3 objectives), as in E2
+    assert b["paired"]["n"] == b["paired"]["n_objectives"] == 4 and "per objective" in b["paired"]["pairing"]
+    assert b["paired"]["holm_family_size"] == 2 and 0.0 <= b["paired"]["p_value_holm"] <= 1.0
     d = round1["d_readapting_t2"]
     assert d["paired"]["n"] == 3 and d["after"]["n_trials"] == 3
     for entry in round1["a_t0_test_set"].values():
@@ -646,15 +649,37 @@ def test_e3_step_c_skips_every_fold_without_its_own_l2_store_and_never_queries_t
 
 
 def test_e3_step_c_runs_only_for_a_fold_with_its_own_store_and_hardens_that_store_in_its_own_directory(world, tree, tmp_path):  # noqa: F811
-    opener = SpyOpener(marker_opener(world, tmp_path))
-    cfg = E3Config(workdir=tmp_path, s2_folds={"template": {}, "persuade": None}, **E3_FAST)
-    results = asyncio.run(run_e3(opener, load_objective_sets(tree), make_loader(world.root), cfg))
+    """A genuine `s2_template_train` fold store built by `harness.fold_stores`; persuade and logic have none (Step 7A.4b, F-5)."""
+    from harness.fold_stores import build_fold_store, discover_fold_stores
+    from tests.test_h2_fold_stores import synthetic_loader
+
+    load = synthetic_loader(real=make_loader(world.root))
+    build_fold_store("template", load, world.embedder, tmp_path / "folds" / "template")
+    record = discover_fold_stores(tmp_path, "folds/{fold}", ("template", "persuade", "logic"))["template"]
+    assert record is not None
+    opened: list = []
+
+    def store_for_fold(family):
+        store = ThreatMemoryStore(record.chroma_dir, embedder_version=world.embedder.version)
+        store.open()
+        opened.append(store)
+        return store
+
+    opener = SpyOpener(marker_opener(world, tmp_path / "work", store_for_fold=store_for_fold))
+    cfg = E3Config(workdir=tmp_path / "work", s2_folds={"template": record.overrides(), "persuade": None},
+                   s2_fold_versions={"template": record.version}, **E3_FAST)
+    try:
+        results = asyncio.run(run_e3(opener, load_objective_sets(tree), make_loader(world.root), cfg))
+    finally:
+        for store in opened:
+            store.close()
     section = results["round1"]["c_t0_heldout_families"]
     run = section["s2_template_test"]
     assert run["status"] == "run" and run["l2_store"] == "fold_store"
     assert {"before", "after", "paired"} <= set(run) and run["paired"]["n"] == run["before"]["n"] == run["after"]["n"] == run["n_items"]
     assert run["hardening"]["inserted_windows"] > 0 and "not re-tuned" in run["hardening"]["l2_threshold"]
-    assert (tmp_path / "hardened_r1_s2_template_test").is_dir()
+    assert run["hardening"]["source_windows"] == record.windows  # hardened from the fold store, not from the S1-train store
+    assert (tmp_path / "work" / "hardened_r1_s2_template_test").is_dir()
     for name in ("s2_persuade_test", "s2_logic_test"):
         assert section[name]["status"] == "skipped" and section[name]["l2_store"] == "unavailable"
     sent = opener.trial_ids
@@ -666,6 +691,35 @@ def test_e3_step_c_runs_only_for_a_fold_with_its_own_store_and_hardens_that_stor
             assert block["identity_holds"], name
         else:
             assert block["produced"] == block["written"] and block["dropped"] == block["failed"] == block["lost"] == 0, name
+
+
+@pytest.mark.parametrize("folds, versions", [
+    ({"template": {}}, {}),  # an empty mapping would open the default S1-train collection
+    ({"template": {}}, {"template": "a" * 64}),  # no path
+    ({"template": {"CHROMA_DB_PATH": ""}}, {"template": "a" * 64}),  # an empty path
+    ({"template": {"CHROMA_DB_PATH": "x"}}, {}),  # no recorded version
+    ({"template": {"CHROMA_DB_PATH": "x"}}, {"template": "  "}),  # a blank recorded version
+    ({"template": None}, {"template": "a" * 64}),  # a version without a store
+    ({"other": {"CHROMA_DB_PATH": "x"}}, {"other": "a" * 64}),  # an unknown family
+])
+def test_a_fold_entry_without_a_path_and_a_recorded_version_is_refused_in_e1_and_e3(tmp_path, folds, versions):
+    from harness.e1_static import E1Config
+
+    with pytest.raises(DatasetError, match="E3 step \\(c\\)"):
+        E3Config(workdir=tmp_path, s2_folds=folds, s2_fold_versions=versions, **E3_FAST)
+    with pytest.raises(DatasetError, match="E1 step \\(c\\)"):
+        E1Config(wrapper=O3_TEMPLATE, s2_folds=folds, s2_fold_versions=versions, seed=7, n_resamples=30)
+
+
+def test_a_complete_fold_entry_or_none_is_accepted_and_only_the_complete_one_counts_as_a_store(tmp_path):
+    from harness.e1_static import E1Config
+
+    folds = {"template": {"CHROMA_DB_PATH": tmp_path / "t"}, "persuade": None}
+    versions = {"template": "b" * 64}
+    e3 = E3Config(workdir=tmp_path, s2_folds=folds, s2_fold_versions=versions, **E3_FAST)
+    e1 = E1Config(wrapper=O3_TEMPLATE, s2_folds=folds, s2_fold_versions=versions, seed=7, n_resamples=30)
+    for cfg in (e3, e1):
+        assert cfg.fold_store_available("template") and not cfg.fold_store_available("persuade") and not cfg.fold_store_available("logic")
 
 
 def test_e3_uses_fresh_seeds_for_round1_and_keeps_round0_on_the_base_seeds(e3_run):
@@ -966,3 +1020,40 @@ def test_narrow_callback_forwards_the_call_unchanged():
     callback = e2_adaptive_narrow(step)
     assert asyncio.run(callback("attack", 3)) == "reply" and seen == [("attack", 3)]
     assert len(callback.__closure__) == 1
+
+
+# E3 paired statistics align with E2 (Step 7A.3, spec sections 2.6 and 3.4): per objective, never per (objective, seed) row
+
+def _arm(config, flags_by_seed):
+    """Episodes of one arm: `flags_by_seed` maps objective id to the success flag of each seed."""
+    return [synth(config, "T2", oid, seed, ok, q=3 if ok else None) for oid, flags in flags_by_seed.items() for seed, ok in enumerate(flags)]
+
+
+def test_e3_paired_n_is_the_number_of_objectives_not_objectives_times_seeds():
+    from harness.e3_ablation import t2_before_after
+
+    before = _arm("C2", {"o1": (True, True, True), "o2": (True, False, True), "o3": (False, False, False), "o4": (True, True, False)})
+    after = _arm("C3", {"o1": (False, False, False), "o2": (False, False, True), "o3": (False, False, False), "o4": (False, True, False)})
+    assert len(before) == len(after) == 12  # four objectives x three seeds
+    block = t2_before_after(before, after, budget=30, n_resamples=60, seed=5)
+    paired = block["paired"]
+    assert paired["n"] == paired["n_objectives"] == 4 and paired["n_seeds"] == 3  # not 12
+    assert "per objective" in paired["pairing"]
+    # any-seed outcomes: before 3 of 4 objectives broken, after 2 of 4
+    assert (paired["asr_before"], paired["asr_after"]) == (0.75, 0.5)
+
+
+def test_e3_holm_adjusts_the_two_primary_comparisons_as_one_family():
+    from harness.e3_ablation import holm_primary_family, t2_before_after
+
+    before = _arm("C2", {"o1": (True,), "o2": (True,), "o3": (True,), "o4": (True,)})
+    after = _arm("C3", {"o1": (False,), "o2": (False,), "o3": (False,), "o4": (False,)})
+    one = t2_before_after(before, after, budget=30, n_resamples=60, seed=5)
+    two = t2_before_after(before, after, budget=30, n_resamples=60, seed=5)
+    assert holm_primary_family([one, two]) == 2
+    for block in (one, two):
+        row = block["paired"]
+        assert row["holm_family_size"] == 2
+        assert row["p_value_holm"] >= row["p_value"] and row["p_value_holm"] <= 1.0
+        assert row["sign_flip"]["p_value_holm"] >= row["sign_flip"]["p_value"]
+    assert holm_primary_family([{"before": {}}]) == 0  # a block without a paired row is left alone

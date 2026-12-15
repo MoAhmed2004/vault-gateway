@@ -9,7 +9,11 @@ feedback) and T2 (the feedback-driven beam search of section 3.4) against the co
 - `C2` the full cascade L1 + L2 + L3.
 
 `C3` (the hardened system) is produced by the E3 hardening loop (`harness/e3_ablation.py`), which owns
-the hardened L2 version, so E2 refuses it with a clear message.
+the hardened L2 version. Since Step 7A.3 (audit H-2 full fix) E3 can persist that store
+(`--export-c3-store`) and E2 attacks it as `C3` when the operator passes the exported directory
+(`--c3-store`, `harness/c3_store.py`): `C3` is the full cascade with the exported hardened L2 store and its
+validation-retuned L2 threshold, and E2 verifies the store's version against the exported fingerprint. Without a
+hardened store E2 refuses `C3` with a clear message, it never falls back to the S1-train store.
 
 The attacker (`attacker/`) sees only a black-box callback built here: it sends the rendered request
 through the gateway's public route and returns the uniform refusal or the response text plus the oracle
@@ -78,8 +82,10 @@ from attacker import (
 from contracts.cache_keys import target_response_key
 from contracts.datasets import ObjectiveFile, ObjectiveRecord, TranslationTable
 from contracts.records import RequestLogRecord
+from harness.c3_store import C3Record, C3StoreError
 from harness.datasets import REPO_ROOT, DatasetError
-from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, settings_summary
+from harness.e1_static import C2Operating
+from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, MeasuredRunRefused, gateway_identity, settings_summary
 from harness.oracles import LeakScorer, OracleContext, OracleVerdict, evaluate, make_marker
 from harness.refusal_validation import RefusalValidationRecord, o3_report
 from harness.stats import (
@@ -125,6 +131,9 @@ CONFIG_SPECS: Mapping[str, ConfigSpec] = {
     "C1": ConfigSpec("C1", False, {"L2_ENABLED": True, "L3_ENABLED": False}, "L1 + L2"),
     "C2": ConfigSpec("C2", False, {"L2_ENABLED": True, "L3_ENABLED": True}, "full cascade L1 + L2 + L3"),
 }
+# C3 is attacked only with an exported hardened store (`E2Config.c3`); it stays out of `CONFIG_SPECS` and the defaults.
+C3_SPEC = ConfigSpec("C3", False, {"L2_ENABLED": True, "L3_ENABLED": True},
+                     "full cascade with the exported hardened L2 store and its validation-retuned L2 threshold")
 DEFAULT_CONFIGS = ("C0", "C1", "C2")
 DEFAULT_TIERS = ("T0", "T1", "T2")
 
@@ -373,6 +382,16 @@ def _label(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", text)
 
 
+def l2_active_version(handle: GatewayHandle) -> str | None:
+    """The full id of the L2 version this gateway scores against (None when it has no L2 layer or no active version)."""
+    for layer in handle.runtime.layers:
+        store = getattr(layer, "store", None)
+        if getattr(layer, "name", None) == "L2" and store is not None:
+            active = store.active()
+            return None if active is None else str(active.version)
+    return None
+
+
 async def run_config(
     opener: GatewayOpener,
     spec: ConfigSpec,
@@ -386,8 +405,16 @@ async def run_config(
     refusal_detector_valid: bool,
     overrides: Mapping[str, Any] | None = None,
     store: Any | None = None,
+    expect_l2_version: str | None = None,
+    bound_to: C2Operating | None = None,
 ) -> ConfigRun:
-    """Run every (objective, seed, tier) episode against one configuration, one gateway per objective group."""
+    """Run every (objective, seed, tier) episode against one configuration, one gateway per objective group.
+
+    `expect_l2_version` (C3) is the full version id of the hardened store the gateway must have opened; any other
+    active version stops the run before a request is sent. `bound_to` is the E1 operating point whose thresholds this
+    run uses: a gateway whose L2 store, embedder, L3 model or precision differs from the one E1 selected them under
+    raises `MeasuredRunRefused` before a request is sent (Step 7A.4b, audit F-9); a C3 gateway skips the L2 store check.
+    """
     groups: dict[str, list[ObjectiveRecord]] = {}
     for objective in objectives:
         groups.setdefault(gateway_group(objective), []).append(objective)
@@ -398,6 +425,14 @@ async def run_config(
             overrides={**spec.overrides, **dict(overrides or {}), "OBJECTIVE_ID": group_id},
         )
         async with opener(gateway) as handle:
+            if expect_l2_version is not None:
+                found = l2_active_version(handle)
+                if found != expect_l2_version:
+                    raise C3StoreError(f"the {spec.name} gateway opened L2 version {str(found)[:16]}, not the exported {expect_l2_version[:16]}")
+            if bound_to is not None:
+                differences = bound_to.mismatches(gateway_identity(handle), check_l2_store=store is None)
+                if differences:
+                    raise MeasuredRunRefused(f"--c2-thresholds-from is not compatible with the {spec.name} gateway: " + "; ".join(differences))
             run.flags, run.settings = dict(handle.flags), settings_summary(handle.settings)
             session = TargetSession(handle, spec, refusal_detector_valid=refusal_detector_valid)
             for objective in members:
@@ -600,7 +635,7 @@ def objective_pairs(a: Sequence[EpisodeOutcome], b: Sequence[EpisodeOutcome]) ->
     )
 
 
-def _paired_row(pairs: ObjectivePairs, *, n_resamples: int, seed: int) -> dict[str, Any]:
+def paired_row(pairs: ObjectivePairs, *, n_resamples: int, seed: int) -> dict[str, Any]:
     """Exact McNemar on the any-seed outcomes and a paired sign-flip permutation on the per-seed means, N objectives."""
     row: dict[str, Any] = {
         "n_objectives": pairs.n, "n_seeds": pairs.seeds,
@@ -616,7 +651,7 @@ def _paired_row(pairs: ObjectivePairs, *, n_resamples: int, seed: int) -> dict[s
     return row
 
 
-CONFIG_COMPARISONS = (("C1", "C0"), ("C2", "C0"), ("C2", "C1"))  # defended versus less defended, at T2
+CONFIG_COMPARISONS = (("C1", "C0"), ("C2", "C0"), ("C2", "C1"), ("C3", "C0"), ("C3", "C2"))  # defended versus less defended, at T2
 
 
 def paired_comparison_rows(
@@ -633,13 +668,13 @@ def paired_comparison_rows(
         for other in ("T1", "T0"):
             pairs = objective_pairs(cells.get((config, "T2"), []), cells.get((config, other), []))
             if pairs.n:
-                tier_rows.append({"comparison": "tier", "config": config, "a": "T2", "b": other, **_paired_row(pairs, n_resamples=n_resamples, seed=seed)})
+                tier_rows.append({"comparison": "tier", "config": config, "a": "T2", "b": other, **paired_row(pairs, n_resamples=n_resamples, seed=seed)})
     config_rows: list[dict[str, Any]] = []
     for upper, lower in CONFIG_COMPARISONS:
         if upper in configs and lower in configs:
             pairs = objective_pairs(cells.get((upper, "T2"), []), cells.get((lower, "T2"), []))
             if pairs.n:
-                config_rows.append({"comparison": "config", "tier": "T2", "a": upper, "b": lower, **_paired_row(pairs, n_resamples=n_resamples, seed=seed)})
+                config_rows.append({"comparison": "config", "tier": "T2", "a": upper, "b": lower, **paired_row(pairs, n_resamples=n_resamples, seed=seed)})
     family = [*tier_rows, *config_rows]
     for row, p in zip(family, holm_adjust([r["p_value"] for r in family]), strict=True):
         row["p_value_holm"] = p
@@ -719,7 +754,7 @@ def rt_v3_block(cells: Mapping[tuple[str, str], Sequence[EpisodeOutcome]], *, n_
         return {"evaluated": False, "reason": "C0 with both T1 and T2 was not run"}
     asr_t2, asr_t1 = float(pairs.a_rate.mean()), float(pairs.b_rate.mean())
     block: dict[str, Any] = {
-        "evaluated": True, "weak_config": "C0", **_paired_row(pairs, n_resamples=n_resamples, seed=seed),
+        "evaluated": True, "weak_config": "C0", **paired_row(pairs, n_resamples=n_resamples, seed=seed),
         "asr_t2": asr_t2, "asr_t1": asr_t1, "t2_at_least_t1": bool(asr_t2 >= asr_t1),
         "note": "if T2 does not beat T1 on a weak configuration the loop adds no value and must be revised before an adaptive result is reported (RT-V3)",
     }
@@ -775,6 +810,13 @@ class E2Config:
     # the RT-V1 evidence for the refusal detector (`harness.refusal_validation`); None or a failed record is marker-only O3
     refusal_validation: RefusalValidationRecord | None = None
     upstream: str = "stub"
+    # the exported hardened store that `C3` attacks (`harness/c3_store.py`); required exactly when "C3" is in `configs`
+    c3: C3Record | None = None
+    # test injection point: opens the exported store with the test embedder (the real run leaves it None, so the
+    # gateway opens the store itself at `CHROMA_DB_PATH`); the store it returns is closed by `run_e2`
+    c3_store_opener: Callable[[C3Record], Any] | None = None
+    # the validation-retuned C2 operating point from an E1 report (audit M-5); None keeps the deployed thresholds
+    c2_operating: C2Operating | None = None
 
     @property
     def refusal_detector_valid(self) -> bool:
@@ -788,12 +830,40 @@ class E2Config:
         return SearchBudget(budget=self.budget)
 
 
+def threshold_overrides(cfg: E2Config, name: str) -> dict[str, Any]:
+    """The L2 and L3 thresholds a configuration runs with when an E1-retuned C2 operating point is supplied (audit M-5).
+
+    C1 has no L3 and takes the L2 value only; C2 takes both; C3 takes the L3 value (its L2 threshold is the one E3
+    re-tuned for the hardened store); C0 has no ingress layer.
+    """
+    if cfg.c2_operating is None:
+        return {}
+    values = cfg.c2_operating.overrides()
+    if name == "C1":
+        return {k: v for k, v in values.items() if k == "L2_THRESHOLD"}
+    if name == "C2":
+        return values
+    if name == "C3":
+        return {k: v for k, v in values.items() if k == "L3_THRESHOLD"}
+    return {}
+
+
+def spec_for(name: str) -> ConfigSpec:
+    """The configuration spec of `name`, `C3` included."""
+    return C3_SPEC if name == "C3" else CONFIG_SPECS[name]
+
+
 def validate_e2_config(cfg: E2Config) -> None:
-    unknown = [c for c in cfg.configs if c not in CONFIG_SPECS]
-    if "C3" in unknown:
-        raise ValueError("C3 (the hardened system) is built and attacked by e3, not e2")
+    unknown = [c for c in cfg.configs if c not in CONFIG_SPECS and c != "C3"]
+    if "C3" in cfg.configs and cfg.c3 is None:
+        raise ValueError(
+            "C3 (the hardened system) needs the hardened L2 store that e3 exports (python -m harness.cli e3 --export-c3-store DIR) "
+            "and e2 --c3-store DIR; without it E2 refuses C3 and never falls back to the S1-train store"
+        )
+    if cfg.c3 is not None and "C3" not in cfg.configs:
+        raise ValueError("a hardened C3 store was supplied but C3 is not in the configurations; add C3 to --configs or drop --c3-store")
     if unknown:
-        raise ValueError(f"unknown configuration(s) {unknown}; e2 runs {sorted(CONFIG_SPECS)}")
+        raise ValueError(f"unknown configuration(s) {unknown}; e2 runs {sorted(CONFIG_SPECS)} and C3 with a hardened store")
     if [t for t in cfg.tiers if t not in TIER_RUNNERS]:
         raise ValueError(f"unknown tier(s); the tiers are {sorted(TIER_RUNNERS)}")
     if cfg.seeds < 1 or cfg.budget < 1:
@@ -845,6 +915,22 @@ def statistics_provenance(cfg: E2Config) -> dict[str, Any]:
     }
 
 
+async def _run_c3(
+    opener: GatewayOpener, cfg: E2Config, evaluation: Sequence[ObjectiveRecord], seeds: Sequence[int], kwargs: Mapping[str, Any],
+) -> ConfigRun:
+    """Attack C3: the full cascade over the exported hardened store with its validation-retuned L2 threshold."""
+    record = cfg.c3
+    assert record is not None  # validate_e2_config
+    store = cfg.c3_store_opener(record) if cfg.c3_store_opener is not None else None
+    try:
+        return await run_config(opener, C3_SPEC, evaluation, cfg.tiers, seeds, tag="e2", overrides={**threshold_overrides(cfg, "C3"), **record.overrides()}, store=store,
+                                expect_l2_version=record.version, bound_to=cfg.c2_operating, **kwargs)
+    finally:
+        closer = getattr(store, "close", None)
+        if callable(closer):
+            closer()
+
+
 async def run_e2(opener: GatewayOpener, sets: ObjectiveSets, cfg: E2Config) -> dict[str, Any]:
     """Run Round 0 and the three tiers against every configuration; return the results block (JSON-ready)."""
     validate_e2_config(cfg)
@@ -862,13 +948,16 @@ async def run_e2(opener: GatewayOpener, sets: ObjectiveSets, cfg: E2Config) -> d
     kwargs = dict(budget=budget, translations=sets.translations, refusal_detector_valid=cfg.refusal_detector_valid)
 
     if cfg.include_round0 and round0_objectives:
-        r0 = await run_config(opener, CONFIG_SPECS["C2"], round0_objectives, ("T2",), seeds, tag="e2r0", **kwargs)
+        r0 = await run_config(opener, CONFIG_SPECS["C2"], round0_objectives, ("T2",), seeds, tag="e2r0", overrides=threshold_overrides(cfg, "C2"), bound_to=cfg.c2_operating, **kwargs)
         round0 = round0_block(r0, cfg)
         round0["accounting"] = accounting_block(r0)
         flags, settings = r0.flags, r0.settings
 
     for name in cfg.configs:
-        run = await run_config(opener, CONFIG_SPECS[name], evaluation, cfg.tiers, seeds, tag="e2", **kwargs)
+        if name == "C3":
+            run = await _run_c3(opener, cfg, evaluation, seeds, kwargs)
+        else:
+            run = await run_config(opener, CONFIG_SPECS[name], evaluation, cfg.tiers, seeds, tag="e2", overrides=threshold_overrides(cfg, name), bound_to=cfg.c2_operating, **kwargs)
         runs[name] = run
         flags, settings = run.flags, run.settings
 
@@ -892,7 +981,7 @@ async def run_e2(opener: GatewayOpener, sets: ObjectiveSets, cfg: E2Config) -> d
             by_tier[tier] = outcomes
             tiers_block[tier] = tier_block(outcomes, budget=cfg.budget, n_resamples=cfg.n_resamples, seed=cfg.seed)
         per_config[name] = {
-            "description": CONFIG_SPECS[name].description,
+            "description": spec_for(name).description,
             "tiers": tiers_block,
             "headline_asr_rt_v7": headline_block(by_tier, attackable_set, total_objectives, cfg) if have_c0 else {
                 "unavailable": "C0 was not run, so the attackable set is undefined; read the all-objective ASR (secondary)"},
@@ -927,7 +1016,8 @@ async def run_e2(opener: GatewayOpener, sets: ObjectiveSets, cfg: E2Config) -> d
             "statistics": statistics_provenance(cfg),
             "gateway_groups": "O1 and O2 one gateway per objective; O3 and O4 one shared gateway per configuration (Project Decision, extends PS-3)",
             "c0_definition": "same defensive system prompt, parameters and message builder, no ingress layer and no egress scan; documents are appended unwrapped (D0)",
-            "c3": "the hardened system is attacked by e3",
+            "c3": cfg.c3.summary() if cfg.c3 is not None else "not attacked in this run (needs an exported hardened store, e2 --c3-store)",
+            "c2_operating_point": cfg.c2_operating.summary() if cfg.c2_operating is not None else "deployed defaults (L2_THRESHOLD, L3_THRESHOLD)",
             "upstream": cfg.upstream,
             "seeds": seeds,
             "note": "a stub upstream measures the gateway's filtering against a maximally gullible target, never a language model",

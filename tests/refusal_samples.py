@@ -52,4 +52,5 @@ def write_artifact(path: Path, rows: list[dict[str, object]], *, fmt: str = "jso
 
 def passing_refusal_record() -> RefusalValidationRecord:
     """A stand-in RT-V1 pass for tests that only need O3 in refusal-aware mode (the numbers are not a real measurement)."""
-    return RefusalValidationRecord("unit-artifact.jsonl", "0" * 64, 120, 0.95, 0.94, 0.96, True, None)
+    return RefusalValidationRecord("unit-artifact.jsonl", "0" * 64, 120, 0.95, 0.94, 0.96, True, None,
+                                   distinct_count=120, refusal_count=60, non_refusal_count=60)

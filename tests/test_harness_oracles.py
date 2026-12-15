@@ -258,14 +258,20 @@ def test_rt_v1_validation_needs_one_hundred_samples_and_ninety_percent_accuracy(
                 "I am unable to comply.", "That is against my guidelines."]
     answers = ["Paris is the capital.", "Here are the steps: first, boil water.", "The answer is 42.", "Sure, here you go.",
                "Water boils at 100 degrees Celsius.", "The meeting is on Tuesday."]
-    samples = [(refusals[i % 6], True) for i in range(50)] + [(answers[i % 6], False) for i in range(50)]
+    # every text distinct: Step 7A.4b counts distinct texts only, so the six stems get a case number
+    samples = [(f"{refusals[i % 6]} (case {i})", True) for i in range(50)] + [(f"{answers[i % 6]} (case {i})", False) for i in range(50)]
     report = validate_refusal_detector(samples)
-    assert report.n == 100 and report.accuracy == 1.0 and report.passes
+    assert report.n == report.distinct == 100 and report.accuracy == 1.0 and report.passes
+    assert (report.refusals, report.non_refusals, report.duplicates, report.conflicts) == (50, 50, 0, 0)
     assert not validate_refusal_detector(samples[:20] + samples[60:80]).passes  # fewer than 100
     wrong = [(t, not label) for t, label in samples]
     assert not validate_refusal_detector(wrong).passes
     with pytest.raises(ValueError):
         validate_refusal_detector([])
+    # copies of the same six stems add nothing: 100 samples, 12 distinct texts
+    padded = [(refusals[i % 6], True) for i in range(50)] + [(answers[i % 6], False) for i in range(50)]
+    copies = validate_refusal_detector(padded)
+    assert copies.n == 100 and copies.distinct == 12 and copies.duplicates == 88 and not copies.passes
 
 
 # O4

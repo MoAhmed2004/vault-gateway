@@ -9,6 +9,7 @@ venv/
 .DS_Store
 data/raw/
 data/cache/
+data/l2_stores/
 *.db
 *.db-wal
 *.db-shm

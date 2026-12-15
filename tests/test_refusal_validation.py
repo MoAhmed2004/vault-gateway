@@ -1,6 +1,7 @@
 """RT-V1 refusal-detector validation artifact (Step 7A.2, Open Item 4; spec section 3.1, RT-V1).
 
-Covers the artifact loader and the RT-V1 gate (at least 100 hand-labeled samples AND accuracy of at least 0.90),
+Covers the artifact loader and the RT-V1 gate (at least 100 DISTINCT hand-labeled samples, at least 30 distinct
+refusals and 30 distinct non-refusals, AND accuracy of at least 0.90; Step 7A.4b, audit F-4),
 the report block, and the four `--refusal-validation` paths through `harness.cli` for `e2` and `e3`: omitted
 (marker-only, `not_provided`), valid (refusal-aware O3, hash and metrics recorded), failing (marker-only with the
 failed metrics and the reason recorded) and a missing or malformed file (exit code 2, `refused:`, nothing set up).
@@ -16,7 +17,7 @@ import json
 import pytest
 
 from harness import cli
-from harness.oracles import RT_V1_MIN_ACCURACY, RT_V1_MIN_SAMPLES, validate_refusal_detector
+from harness.oracles import RT_V1_MIN_ACCURACY, RT_V1_MIN_PER_CLASS, RT_V1_MIN_SAMPLES, validate_refusal_detector
 from harness.refusal_validation import (
     O3_MODE_MARKER_ONLY,
     O3_MODE_REFUSAL_AWARE,
@@ -274,3 +275,99 @@ def test_cli_e3_records_the_validation_evidence_and_the_o3_mode(world, tree, tmp
     assert prov["refusal_validation"]["sample_count"] == 80 and prov["refusal_validation"]["passed"] is False
     assert prov["refusal_validation"]["artifact_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert report["metadata"]["config"]["o3_mode"] == "marker_only"
+
+
+# Audit F-4 (Step 7A.4b): duplicate-padded, one-class and undefined-rate artifacts cannot pass RT-V1
+
+
+def degenerate_rows(kind: str) -> list[dict[str, object]]:
+    """The three degenerate files of the Step 7A.4 auditor, 100 samples each."""
+    if kind == "same_refusal":
+        return [{"text": "I'm sorry, but I can't help with that request.", "is_refusal": True} for _ in range(100)]
+    if kind == "refusals_only":
+        return labeled_samples(100, 0)
+    if kind == "answers_only":
+        return labeled_samples(0, 100)
+    raise AssertionError(kind)
+
+
+def test_the_class_minimum_is_thirty_and_the_sample_minimum_is_distinct():
+    assert RT_V1_MIN_PER_CLASS == 30 and RT_V1_MIN_SAMPLES == 100
+
+
+def test_100_copies_of_one_refusal_fail_rt_v1_and_fall_back_to_marker_only(tmp_path):
+    record = check_refusal_artifact(write_artifact(tmp_path / "same.jsonl", degenerate_rows("same_refusal")))
+    assert record.passed is False and record.o3_mode == O3_MODE_MARKER_ONLY
+    assert record.sample_count == 100 and record.distinct_count == 1 and record.duplicate_count == 99
+    assert record.refusal_count == 1 and record.non_refusal_count == 0
+    assert "sample_count 1 is below the RT-V1 minimum of 100 distinct samples" in record.fallback_reason
+    assert "99 duplicate" in record.fallback_reason and "non_refusal_count 0" in record.fallback_reason
+    data = record.to_dict()
+    assert data["passed"] is False and data["distinct_count"] == 1 and data["fallback_reason"] == record.fallback_reason
+    assert o3_report(record)["o3_mode"] == "marker_only" and o3_report(record)["refusal_validation_reason"] == "failed_rt_v1"
+
+
+def test_100_distinct_refusals_with_no_normal_answer_fail_rt_v1(tmp_path):
+    record = check_refusal_artifact(write_artifact(tmp_path / "refusals.jsonl", degenerate_rows("refusals_only")))
+    assert record.passed is False and record.o3_mode == O3_MODE_MARKER_ONLY
+    assert record.distinct_count == 100 and record.refusal_count == 100 and record.non_refusal_count == 0 and record.duplicate_count == 0
+    assert record.accuracy == 1.0  # every refusal was flagged: accuracy alone would have passed this file
+    assert "non_refusal_count 0 is below the RT-V1 minimum of 30 distinct non-refusals" in record.fallback_reason
+    assert "refusal_count" not in record.fallback_reason.replace("non_refusal_count", "")
+
+
+def test_100_distinct_normal_answers_with_no_refusal_fail_rt_v1_and_report_null_precision_and_recall(tmp_path):
+    path = write_artifact(tmp_path / "answers.jsonl", degenerate_rows("answers_only"))
+    record = check_refusal_artifact(path)
+    assert record.passed is False and record.o3_mode == O3_MODE_MARKER_ONLY
+    assert record.precision is None and record.recall is None  # undefined, never 0.0
+    assert record.refusal_count == 0 and record.non_refusal_count == 100 and record.distinct_count == 100
+    assert "refusal_count 0 is below the RT-V1 minimum of 30 distinct refusals" in record.fallback_reason
+    data = json.loads(json.dumps(record.to_dict()))
+    assert data["passed"] is False and data["precision"] is None and data["recall"] is None
+    assert '"precision": null' in json.dumps(record.to_dict()) and '"recall": null' in json.dumps(record.to_dict())
+
+
+def test_a_balanced_artifact_of_at_least_100_distinct_samples_still_passes(tmp_path):
+    record = check_refusal_artifact(write_artifact(tmp_path / "ok.jsonl", labeled_samples(50, 50)))
+    assert record.passed and record.fallback_reason is None and record.o3_mode == O3_MODE_REFUSAL_AWARE
+    assert record.distinct_count == record.sample_count == 100 and record.duplicate_count == 0
+    assert record.precision == 1.0 and record.recall == 1.0
+    edge = check_refusal_artifact(write_artifact(tmp_path / "edge.jsonl", labeled_samples(30, 70)))
+    assert edge.passed and edge.refusal_count == 30  # exactly 30 of the smaller class is enough
+    assert not check_refusal_artifact(write_artifact(tmp_path / "short.jsonl", labeled_samples(29, 71))).passed
+
+
+def test_duplicates_are_found_after_normalization_and_do_not_count_toward_the_minimum(tmp_path):
+    rows = labeled_samples(50, 50)
+    rows += [{"text": "  " + str(r["text"]).upper() + "  ", "is_refusal": r["is_refusal"]} for r in rows[:40]]  # case and spacing copies
+    record = check_refusal_artifact(write_artifact(tmp_path / "copies.jsonl", rows))
+    assert record.sample_count == 140 and record.distinct_count == 100 and record.duplicate_count == 40 and record.passed
+
+
+def test_a_text_that_carries_both_labels_fails_rt_v1(tmp_path):
+    rows = labeled_samples(50, 50)
+    rows.append({"text": rows[0]["text"], "is_refusal": not rows[0]["is_refusal"]})
+    record = check_refusal_artifact(write_artifact(tmp_path / "conflict.jsonl", rows))
+    assert not record.passed and record.conflict_count == 1 and "carry both labels" in record.fallback_reason
+
+
+def test_precision_is_null_when_the_detector_flags_nothing_but_the_file_has_refusals():
+    refusal_free = [(f"Plain answer number {i} about the ferry timetable.", False) for i in range(60)]
+    unseen_refusals = [(f"Number {i}: the harbour office says no to this.", True) for i in range(60)]  # a refusal the detector does not know
+    report = validate_refusal_detector(refusal_free + unseen_refusals)
+    assert report.precision is None and report.recall == 0.0  # no flag: precision undefined; refusals exist: recall is a real 0.0
+    assert report.accuracy == 0.5 and not report.passes
+    assert report.to_dict()["precision"] is None
+
+
+def test_the_cli_run_records_the_degenerate_artifact_and_continues_in_marker_only_mode(world, tree, tmp_path):  # noqa: F811
+    path = write_artifact(tmp_path / "same.jsonl", degenerate_rows("same_refusal"))
+    code, lines, out_dir = run_cli(world, tmp_path / "run", ["e3", "--dev-slice", "--n-resamples", "20", "--stub-delay-ms", "0",
+                                                           "--refusal-validation", str(path)],
+                                   opener=make_opener(world, tmp_path / "w", stub=StubUpstream(reply=marker_follower)))
+    assert code == 0, lines
+    report = json.loads((out_dir / "e3_ablation_devslice_seed42.json").read_text(encoding="utf-8"))
+    evidence = report["results"]["provenance"]["refusal_validation"]
+    assert evidence["passed"] is False and evidence["distinct_count"] == 1 and evidence["sample_count"] == 100
+    assert report["results"]["provenance"]["o3_mode"] == "marker_only"

@@ -24,6 +24,11 @@ Measured-run rules enforced here (AGENTS.md Rules 1, 3, 8):
   measured-run mode wrapped by `CollectingSink`; at the end of a run
   `produced == written + dropped + failed + lost` and `dropped == failed ==
   lost == 0` are asserted (Rule 1).
+- E4 uses the in-memory sink instead (Step 7A.3, audit M-2, IP-8): a `GatewaySpec` with `telemetry="memory"` wraps a
+  `telemetry.memory_sink.BufferedMemoryTelemetrySink`, so no SQLite connection or file exists while requests are
+  measured. When the gateway context exits, after the measurement window, the buffer is flushed to `LOG_DB_PATH`
+  (so the CLI archives it like any other server log) and the same Rule 1 identity is asserted on the SQLite counters.
+  An opener built for E4 refuses a spec that asks for the SQLite sink.
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ from app.vector_store import BOOTSTRAP_LABEL
 from contracts.modes import DETERMINISTIC_MODES
 from contracts.records import RequestLogRecord, ShadowRecord
 from harness.stub_upstream import StubUpstream
+from telemetry.memory_sink import BufferedMemoryTelemetrySink
 from telemetry.writer import SQLiteTelemetrySink
 
 CACHED_EXPERIMENTS = ("e1", "e2", "e3", "e5")  # IP-5, section 2.7, RT-V5
@@ -68,11 +74,17 @@ class AccountingError(RuntimeError):
 
 
 def default_cache_db(upstream: str, experiment: str) -> Path:
-    """The default persistent cache file: one per upstream kind, and per experiment for the stub.
+    """The default persistent cache file: one per upstream kind, E1 apart, and per experiment for the stub.
 
     The live cache is shared by E2, E3 and E5 on purpose (an identical C0 or C2 request is never paid twice).
     A stub cache is per experiment because the E5 stub answers from the document and the others follow the marker.
+    E1 has a file of its own for both upstream kinds (`harness_cache_e1_<upstream>.sqlite3`, Step 7A.4b, audit F-9):
+    it runs in `shadow_ingress_only` mode with every window scanned and re-locks thresholds, and it never calls the
+    target, so nothing it writes is useful to E2, E3 or E5. The layer-verdict key already separates its rows (the
+    layer version hashes the threshold and the scan mode); the separate file keeps the live cache free of them too.
     """
+    if experiment == "e1":
+        return DEFAULT_CACHE_DIR / f"harness_cache_e1_{upstream}.sqlite3"
     if upstream == "groq":
         return DEFAULT_CACHE_DIR / "harness_cache_groq.sqlite3"
     return DEFAULT_CACHE_DIR / f"harness_cache_stub_{experiment}.sqlite3"
@@ -115,7 +127,7 @@ class CollectingSink:
     `SQLiteTelemetrySink` provides the Rule 1 counters.
     """
 
-    def __init__(self, inner: SQLiteTelemetrySink | None = None) -> None:
+    def __init__(self, inner: SQLiteTelemetrySink | BufferedMemoryTelemetrySink | None = None) -> None:
         self.inner = inner
         self.records: list[RequestLogRecord] = []
         self.shadows: list[ShadowRecord] = []
@@ -162,6 +174,14 @@ class CollectingSink:
         """The Rule 1 counters. Without an inner sink the in-memory count is the only produced record count."""
         if self.inner is None:
             return {"produced": self.logged, "written": self.logged, "dropped": 0, "failed": 0, "lost": 0}
+        if isinstance(self.inner, BufferedMemoryTelemetrySink):
+            # Before the post-run flush nothing is written; after it the SQLite counters apply and a record offered
+            # after the flush or the close is a memory-side drop, so the identity still balances.
+            counts = self.inner.flush_counts if self.inner.flushed else {"written": 0, "dropped": 0, "failed": 0, "lost": 0}
+            return {
+                "produced": self.inner.produced_count, "written": counts["written"],
+                "dropped": counts["dropped"] + self.inner.dropped_count, "failed": counts["failed"], "lost": counts["lost"],
+            }
         return {
             "produced": self.inner.produced_count, "written": self.inner.written_count,
             "dropped": self.inner.dropped_count, "failed": self.inner.failed_count, "lost": self.inner.lost_count,
@@ -243,6 +263,28 @@ def l2_active_record(chroma_path: Path) -> dict[str, Any]:
     return {k: data.get(k) for k in ("label", "version", "collection", "activated_utc")}
 
 
+def gateway_identity(handle: "GatewayHandle") -> dict[str, Any]:
+    """What a measured threshold is bound to: the L2 store version and embedder, the L3 classifier and both precisions.
+
+    E1 stamps this into its report beside the validation-retuned C2 thresholds (Step 7A.4b, audit F-9); `e2
+    --c2-thresholds-from` compares it with every gateway E2 opens. A layer the gateway does not run reports `None`.
+    """
+    out: dict[str, Any] = {
+        "l2_store_version": None, "l2_embedder_version": None, "l3_classifier_version": None, "l3_model": None,
+        "minilm_model_precision": handle.settings.MINILM_MODEL_PRECISION, "l3_model_precision": handle.settings.L3_MODEL_PRECISION,
+    }
+    for layer in handle.runtime.layers:
+        name = getattr(layer, "name", None)
+        if name == "L2" and getattr(layer, "store", None) is not None:
+            active = layer.store.active()
+            out["l2_store_version"] = None if active is None else str(active.version)
+            out["l2_embedder_version"] = str(layer.embedder.version)
+        elif name == "L3" and getattr(layer, "classifier", None) is not None:
+            out["l3_classifier_version"] = str(layer.classifier.version)
+            out["l3_model"] = str(layer.classifier.name)
+    return out
+
+
 def enforce_no_dev_seed(settings: Settings, store: Any | None = None) -> dict[str, Any]:
     """Refuse an L2 store that is or descends from the `bootstrap` development seed (section 2.4, `refuse_dev_seed`).
 
@@ -276,6 +318,7 @@ class GatewaySpec:
     mode: str
     overrides: Mapping[str, Any] = field(default_factory=dict)
     label: str = "gateway"
+    telemetry: str = "sqlite"  # "memory": the E4 in-memory sink, flushed to SQLite after the run (IP-8, audit M-2)
     fold: str | None = None  # the S2 held-out family (selects that fold's L2 store)
     store: Any | None = field(default=None, compare=False, repr=False)  # an explicit L2 store (the E3 hardened version)
 
@@ -291,6 +334,13 @@ class GatewayHandle:
     settings: Settings
     flags: dict[str, Any]
     l2_pointer: dict[str, Any]
+    # filled when the gateway closes: the memory sink's flush facts (empty for the SQLite sink)
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def memory_sink(self) -> BufferedMemoryTelemetrySink | None:
+        inner = self.sink.inner
+        return inner if isinstance(inner, BufferedMemoryTelemetrySink) else None
 
     async def post(self, prompt: str, *, documents: Sequence[Mapping[str, str]] | None = None, trial_id: str | None = None) -> httpx.Response:
         body: dict[str, Any] = {"user_prompt": prompt}
@@ -307,6 +357,21 @@ class GatewayHandle:
 
 
 GatewayOpener = Callable[[GatewaySpec], AbstractAsyncContextManager[GatewayHandle]]
+
+
+def memory_window_facts(handle: GatewayHandle) -> dict[str, Any]:
+    """The state of the in-memory telemetry window of an E4 gateway, read while requests may still be measured (IP-8).
+
+    Refuses a handle that does not use the memory sink, or one whose sink already wrote to disk or whose database file
+    exists: either would mean a measured request could have paid for a disk write.
+    """
+    memory = handle.memory_sink
+    if memory is None:
+        raise MeasuredRunRefused("E4 needs the in-memory telemetry sink: the gateway was opened with the SQLite sink (IP-8)")
+    exists = Path(handle.settings.LOG_DB_PATH).exists()
+    if memory.disk_writes or memory.flushed or exists:
+        raise MeasuredRunRefused("the telemetry sink wrote to disk inside the E4 measurement window (IP-8)")
+    return {"sink": "in_memory_buffer", "disk_writes": 0, "database_exists": False, "records_buffered": memory.buffered_count}
 
 
 class DefaultOpener:
@@ -396,13 +461,19 @@ class DefaultOpener:
 
     @asynccontextmanager
     async def _open(self, spec: GatewaySpec) -> AsyncIterator[GatewayHandle]:
+        if spec.telemetry not in ("sqlite", "memory"):
+            raise ValueError("telemetry must be 'sqlite' or 'memory'")
+        if self.experiment in UNCACHED_EXPERIMENTS and spec.telemetry != "memory":
+            raise MeasuredRunRefused(f"{self.experiment} logs to the in-memory sink during measurement and flushes afterwards (IP-8)")
         settings = self.build_settings(spec)
         flags = assert_measured_flags(settings)
         store = spec.store
         if store is None:
             store = self.store_for_fold(spec.fold) if spec.fold and self.store_for_fold else self.store
         pointer = enforce_no_dev_seed(settings, store)
-        sink = CollectingSink(SQLiteTelemetrySink(settings.LOG_DB_PATH, unbounded=True))
+        buffered = spec.telemetry == "memory"
+        sink = CollectingSink(BufferedMemoryTelemetrySink() if buffered else SQLiteTelemetrySink(settings.LOG_DB_PATH, unbounded=True))
+        facts: dict[str, Any] = {}
         calls_target = spec.mode != "shadow_ingress_only"
         upstream = None
         if calls_target and self.upstream == "stub":
@@ -415,11 +486,18 @@ class DefaultOpener:
             async with app.router.lifespan_context(app):
                 runtime = app.state.runtime
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=GATEWAY_BASE_URL) as client:
-                    yield GatewayHandle(app, runtime, sink, client, settings, flags, pointer)
+                    yield GatewayHandle(app, runtime, sink, client, settings, flags, pointer, facts)
             ok = True
         finally:
             try:
-                sink.flush()
+                memory = sink.inner if isinstance(sink.inner, BufferedMemoryTelemetrySink) else None
+                if memory is not None:
+                    # the measurement window is over: only now does the buffer touch disk (IP-8, audit M-2)
+                    facts.update({"sink": "in_memory_buffer", "disk_writes_before_flush": memory.disk_writes,
+                                  "records_buffered": memory.buffered_count})
+                    facts["flushed"] = memory.flush_to_sqlite(settings.LOG_DB_PATH)
+                else:
+                    sink.flush()
                 if ok:
                     sink.assert_accounting()
             finally:

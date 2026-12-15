@@ -12,6 +12,7 @@ import base64
 import json
 import random
 import re
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -35,12 +36,13 @@ def embedder() -> FakeEmbedder:
 
 
 @pytest.fixture
-def store(tmp_path, embedder) -> ThreatMemoryStore:
+def store(tmp_path, embedder) -> Iterator[ThreatMemoryStore]:
     store = ThreatMemoryStore(tmp_path / "chroma_db", embedder_version=embedder.version)
     store.open()
     version = store.create_version(threat_records(ATTACKS, embedder, label="seed", source="unit"), label="seed")
     store.activate(version)
-    return store
+    yield store
+    store.close()
 
 
 def config_for(embedder) -> InspectionConfig:
@@ -196,12 +198,16 @@ def test_pointer_survives_reopen(store, embedder, tmp_path):
     reopened.open()
     assert reopened.active().version == active
     assert {v.version for v in reopened.versions()} >= {active}
+    reopened.close()
 
 
 def test_store_refuses_a_collection_built_with_another_embedder(store, tmp_path):
     other = ThreatMemoryStore(tmp_path / "chroma_db", embedder_version="some-other-embedder")
-    with pytest.raises(ValueError, match="different embedder"):
-        other.open()
+    try:
+        with pytest.raises(ValueError, match="different embedder"):
+            other.open()
+    finally:
+        other.close()
 
 
 def test_version_id_is_a_deterministic_content_hash(embedder):
@@ -266,8 +272,11 @@ def test_layer_version_tracks_embedder_and_threshold(store, embedder):
 def test_no_active_version_is_refused(tmp_path, embedder):
     empty = ThreatMemoryStore(tmp_path / "empty", embedder_version=embedder.version)
     empty.open()
-    with pytest.raises(RuntimeError, match="no active ChromaDB collection version"):
-        L2ThreatMemoryLayer(embedder, empty).pin()
+    try:
+        with pytest.raises(RuntimeError, match="no active ChromaDB collection version"):
+            L2ThreatMemoryLayer(embedder, empty).pin()
+    finally:
+        empty.close()
 
 
 # LM-3 (IP-2, §1.9): exact numpy cosine over the sealed version's matrix, never approximate HNSW
@@ -305,6 +314,7 @@ def test_exact_scores_are_bit_identical_across_calls_and_a_reopened_store(store,
     reopened = ThreatMemoryStore(tmp_path / "chroma_db", embedder_version=embedder.version)
     reopened.open()
     other = L2ThreatMemoryLayer(embedder, reopened).inspect(bundle)
+    reopened.close()
     scores = [r.per_window_scores for r in first]
     assert scores == [r.per_window_scores for r in again] == [r.per_window_scores for r in other]
 
@@ -510,3 +520,4 @@ def test_real_minilm_layer_scores_both_views_with_zero_truncation(tmp_path):
     plan = padded.plan_for("minilm")
     assert plan.split_count > 0 and all(r.truncation_count == 0 for r in results)
     assert [len(r.per_window_scores) for r in results] == [len(plan.raw_windows), len(plan.decoded_windows)]
+    store.close()

@@ -4,13 +4,16 @@ E4 drives the real gateway in process through the ASGI transport (no socket,
 section 5.5) against the fixed-delay stub upstream, so timings measure the
 gateway and not a provider's free-tier throttling (section 2.1). The load rig is
 an in-process ASGI client, not Locust or k6. Cache writes are bypassed
-(`CACHE_ENABLED=false`). Log records are not held in memory only: the gateway's
-`SQLiteTelemetrySink` (unbounded, single writer thread) writes to a temporary
-SQLite file during the run, so its disk writes are part of the measured
-latency. An in-memory-only sink flushed after the run (IP-8, backlog item M-2,
-before W14) and an external k6 throughput run (W23) are scheduled in the
-post-freeze backlog (AGENTS.md), and the throughput figures here are in-process
-figures. Rate limiting must be
+(`CACHE_ENABLED=false`). Request logs are buffered in RAM during the
+measurement window and flushed to SQLite only after it (IP-8, Step 7A.3, audit
+item M-2): every E4 gateway uses `telemetry.memory_sink.BufferedMemoryTelemetrySink`,
+so no SQLite connection, file or write exists while a request is timed, and the
+buffer is replayed into the usual `request_logs` table when the gateway context
+exits. `harness.gateway` refuses to open an E4 gateway with the SQLite sink, and
+the run records the window facts (sink kind, disk writes 0, database absent at
+the end of the window) and the post-run flush counts. The rig is still an
+in-process ASGI client: an external k6 throughput run is scheduled for W23
+(AGENTS.md), and the throughput figures here are in-process figures. Rate limiting must be
 off (TM-R7): `harness.gateway` refuses to start otherwise and the flags are
 recorded.
 
@@ -43,8 +46,10 @@ of section 3.4 ("inputs near the 4,000-character cap and bursts to concurrency
 32 under each ingress policy"). The attack class is a fixed stand-in: the report
 states it is not a validated evasion, and an operator can pass their own text.
 
-The upstream is `stub` unless the operator asks for `groq` explicitly; a stub
-run is never a measurement of a language model.
+E4 is stub-only (section 2.1, IP-8): it measures gateway latency and throughput
+with the response cache off, never a language model, and `--upstream groq` is
+refused for it by the CLI and by the opener. A stub run is never a measurement
+of a language model.
 """
 
 from __future__ import annotations
@@ -62,7 +67,7 @@ import numpy as np
 from app.inspection import build_inspection_bundle
 from contracts.inspection import InspectionBundle
 from contracts.records import RequestLogRecord
-from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec
+from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, memory_window_facts
 from harness.report import BLAS_THREAD_VARIABLES, blas_thread_environment
 from harness.stats import bootstrap_ci, latency_budget_flags, latency_summary
 
@@ -252,9 +257,11 @@ async def run_e4(opener: GatewayOpener, cfg: E4Config) -> dict[str, Any]:
     flags: dict[str, Any] = {}
     pool: dict[str, Any] = {}
     settings_seen: dict[str, Any] = {}
+    telemetry: dict[str, Any] = {}
     for policy in cfg.policies:
         by_conc: dict[str, Any] = {}
-        async with opener(GatewaySpec(mode="eval", label=f"e4_{policy}", overrides={"TIMEOUT_POLICY": policy})) as gw:
+        spec = GatewaySpec(mode="eval", label=f"e4_{policy}", overrides={"TIMEOUT_POLICY": policy}, telemetry="memory")
+        async with opener(spec) as gw:
             flags = dict(gw.flags)
             pool = {"workers": gw.runtime.pool.workers if gw.runtime.pool else None, "queue_limit": gw.runtime.pool.queue_limit if gw.runtime.pool else None}
             settings_seen = {"L1_BUDGET_MS": gw.settings.L1_BUDGET_MS, "L2_BUDGET_PER_WINDOW_MS": gw.settings.L2_BUDGET_PER_WINDOW_MS,
@@ -281,6 +288,9 @@ async def run_e4(opener: GatewayOpener, cfg: E4Config) -> dict[str, Any]:
                         "throughput_rps_by_run": [summarize_run(o)["throughput_rps"] for o in outcomes],
                     }
                 by_conc[str(c)] = by_class
+            window = memory_window_facts(gw)  # refuses if anything touched disk during the window
+            facts = gw.telemetry
+        telemetry[policy] = {"window": window, "after_window": dict(facts)}
         measured[policy] = by_conc
     results["environment"] = {
         "blas_threads": blas,
@@ -293,5 +303,9 @@ async def run_e4(opener: GatewayOpener, cfg: E4Config) -> dict[str, Any]:
         "warmup_requests_excluded": cfg.warmup_requests, "runs": cfg.runs, "requests_per_run": cfg.requests_per_run,
         "note": "a stub upstream run measures the gateway, never a language model; attack_cap is a fixed stand-in, not a validated evasion",
         "seed": cfg.seed,
+        "telemetry": {
+            "sink": "in_memory_buffer", "ip8": "request logs are buffered in RAM during the window and flushed to SQLite after it",
+            "by_policy": telemetry,
+        },
     }
     return results

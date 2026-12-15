@@ -337,7 +337,7 @@ def _e1(world, tmp, root, **cfg):
     import asyncio
 
     opener = make_opener(world, tmp)
-    config = E1Config(**{"wrapper": E1_WRAPPER, **E1_FAST, "s2_folds": {f: {} for f in FAMILIES}, **cfg})
+    config = E1Config(**{"wrapper": E1_WRAPPER, **E1_FAST, "s2_folds": {f: None for f in FAMILIES}, **cfg})
     return asyncio.run(run_e1(opener, make_loader(root), config))
 
 
@@ -410,8 +410,10 @@ def test_e1_mcnemar_rows_are_holm_adjusted(e1_run):
 
 def test_e1_s2_folds_report_per_family_recall_and_a_macro_average(e1_run):
     s2 = e1_run["s2_lofo"]
-    assert set(s2["folds"]) == set(FAMILIES) and all(f["l2_store"] == "fold_store" for f in s2["folds"].values())
-    assert s2["macro_average_recall"]["L1+L2+L3"]["deployed"] > 0.0
+    # the shared fixture has no fold stores (genuine ones are built in tests/test_h2_fold_stores.py): L2 is unavailable per fold
+    assert set(s2["folds"]) == set(FAMILIES) and all(f["l2_store"] == "unavailable" for f in s2["folds"].values())
+    assert all(f["threshold_source"] == "s1_train_val" and f["thresholds"]["l2_threshold"] is None for f in s2["folds"].values())
+    assert s2["macro_average_recall"]["L1+L3"]["deployed"] > 0.0
     assert all(f["configs"]["L1"]["deployed"]["descriptive_only"] for f in s2["folds"].values())  # n = 6 < 30
 
 
@@ -1044,6 +1046,10 @@ def test_the_default_cache_files_are_per_upstream_and_git_ignored():
     assert default_cache_db("groq", "e2") == default_cache_db("groq", "e5")  # a live cache is shared by E2, E3 and E5
     assert default_cache_db("stub", "e2") != default_cache_db("stub", "e5")
     assert default_cache_db("stub", "e2") != default_cache_db("groq", "e2")
+    for upstream in ("stub", "groq"):  # E1 shadow runs never share a file with E2, E3 or E5 (Step 7A.4b, audit F-9)
+        e1 = default_cache_db(upstream, "e1")
+        assert e1.name == f"harness_cache_e1_{upstream}.sqlite3"
+        assert all(e1 != default_cache_db(upstream, other) for other in ("e2", "e3", "e5"))
     assert all(Path(default_cache_db(u, "e2")).parent == REPO_ROOT / "data" / "cache" for u in ("stub", "groq"))
     ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert "data/cache/" in ignored and "*.sqlite*" in ignored

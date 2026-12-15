@@ -909,3 +909,105 @@ Zero new dependencies. `contracts/`, `app/`, `telemetry/` and `attacker/` are un
 - W14 items stay open for Step 7A.3: the full H-2 fix (per-fold `s2_{f}_train` L2 stores and a persistent hardened C3 store), M-2 with the IP-8 buffering test, M-5 (including the wrapped-benign FPR check of the C2 baseline), L-3 and item 7.
 - E3 keeps its per-(objective, seed) pairing; the per-objective aggregation of M-4 is implemented in E2 only.
 - No run on the real datasets or against Groq was made.
+
+## [Unreleased] - Step 7A.3 (Post-Freeze Backlog, W14 final batch: H-2, M-2 with IP-8, M-5, L-3, Item 7, handle leak, E3 paired statistics)
+
+Zero new dependencies. `contracts/` and `attacker/` are untouched and `SCHEMA_VERSION` stays 2. The runtime changes are `app/vector_store.py` and the new `telemetry/memory_sink.py`; everything else is `harness/`, `scripts/` and tests. No Groq call or network call was made, and nothing was committed, pushed or tagged. This closes the whole W12-W14 Post-Freeze Audit Backlog.
+
+### H-2 full fix: per-fold L2 stores and the persisted C3 store
+
+- `harness/fold_stores.py` and `scripts/build_s2_l2_stores.py`: one L2 store per leave-one-family-out fold, built from `s2_{f}_train` only into `data/l2_stores/s2_folds/<fold>/` (git-ignored). The builder refuses a train side that holds an item of the held-out family, shares an id or a canonical text with `s2_{f}_test`, is not the train partition, or would write into the committed S1-train store. Output is deterministic (texts sorted by id, content-addressed version).
+- Each fold directory holds `chroma_db/` and a fingerprinted `fold_store.json`. `--s2-store-template` (E1 and E3, default `data/l2_stores/s2_folds/{fold}`) verifies it before use: a directory without a valid record is refused with exit 2, a missing directory leaves the fold at `l2_store: unavailable`, and the S1-train store is never a fallback. E3 and E1 step (c) check that the gateway opened the recorded fold version.
+- `harness/c3_store.py`, `e3 --export-c3-store PATH`: the hardened L2 store and a fingerprinted `c3_store.json` (version, parent, windows, inserted windows, re-tuned L2 threshold, embedder version) are written before the temporary work directory is removed, verified by reading them back and by opening the store, and refused over a non-empty or work-directory destination. `e2 --c3-store PATH` verifies the fingerprint and the active version and attacks C3 with that store and threshold; E2 exits 2 with `refused:` when C3 is in `--configs` without `--c3-store`, when `--c3-store` is given without C3, or when the store fails verification.
+- Tests: `tests/test_h2_fold_stores.py` (no `s2_{f}_test` text in any fold store, guard refusals, determinism, tampering, E3 and E1 step (c) before and after with per-fold stores, missing store still unavailable) and `tests/test_h2_c3_store.py` (export with a Round 0 bypass, persistence after the CLI exits, loadable by E2, E2 refusals).
+
+### M-2 and IP-8: in-memory E4 log sink
+
+- `telemetry/memory_sink.py`: `BufferedMemoryTelemetrySink` holds every record in RAM during the measurement window; `flush_to_sqlite(db_path)` writes them once, in production order, after it. `harness/gateway.py` gives E4 this sink (`GatewaySpec.telemetry="memory"`; an E4 opener refuses the SQLite sink), flushes when the gateway context exits so the CLI archives the log as before, and asserts the Rule 1 identity on the SQLite counters. `harness/e4_latency.py` records the window facts per policy and its docstring now says the logs are buffered in RAM and flushed after the window. The rig remains an in-process ASGI client; the external k6 run is scheduled for W23. `CACHE_ENABLED` stays false and the upstream stays the stub.
+- Test: `tests/test_ip8_buffering.py` (zero SQLite connections to the gateway log inside the window, every `request_logs` row readable after the flush, double flush refused, late records counted as dropped).
+
+### M-5: C2 baseline re-tune and wrapped-benign FPR check
+
+- `harness/e1_static.py`: `retune_c2_baseline` selects the C2 L2 and L3 thresholds from `d_ben_1_val` scores only (validation partitions are checked), and `results.c2_baseline` records the deployed and re-tuned thresholds and the validation operating point (benign FPR, malicious recall). `wrapped_benign_fpr_check` reports `wrapped_benign_fpr`, `unwrapped_benign_fpr` and `wrapped_minus_unwrapped_fpr` per benign set for the deployed and the re-tuned thresholds. `harness/cli.py` stamps the re-tune into the report metadata. `e2 --c2-thresholds-from <E1 report>` runs C1 and C2 at the re-tuned thresholds and refuses a dev-slice, non-E1 or test-tuned report.
+- Tests: `tests/test_m5_c2_baseline.py`.
+
+### L-3: report before cleanup
+
+- `harness/cli.py`: the log archive, the C3 export and the JSON report (flushed and fsynced by `harness/report.py`) are written before the temporary work directory is removed. Removal goes through `work_directory`, which retries once and then prints a warning instead of raising, so a Windows file lock cannot discard a report. Test: `tests/test_h2_c3_store.py` (cleanup failure with and without a failing retry, report present when cleanup starts).
+
+### Item 7 and the handle leak
+
+- `app/vector_store.py`: `create_version` seeds the matrix cache from the records it just wrote and no longer reads the collection back (no `Collection.get`, no `_load` after creation). The seeded matrix is bit-identical to a fresh read-back, and versions and similarity results are unchanged.
+- `ThreatMemoryStore.close()` now closes the ChromaDB client, which released the SQLite and HNSW handles that were previously kept until the process exited. The `app/main.py` lifespan already closed a store it owns and is unchanged.
+- Tests: `tests/test_vector_store_7a3.py` (no `Collection.get` during creation, identical fingerprints and scores, zero open files under the store after `close()`, sequential instances and gateway lifespans without the conftest reset; the handle and read-back tests fail on the previous code).
+
+### E3 paired statistics aligned with E2
+
+- `harness/e3_ablation.py`: the T2 before and after comparisons (b) and (d) use `objective_pairs` and `paired_row` from E2, so N is the number of objectives, with Holm across the two comparisons (`holm_primary_family`). `tests/test_harness_e2_e3.py` checks N against the objective count and the Holm adjustment.
+
+### Limits
+
+- No run on the real datasets or against Groq was made; the per-fold stores and the C3 store were exercised with the fake embedder on synthetic data. Real fold stores are built with `scripts/build_s2_l2_stores.py`.
+- The E4 rig is in process; the external k6 throughput run remains scheduled for W23.
+- `attacker/` still runs in the harness process (R-5).
+- Next: the Step 7A.4 VAULT Auditor review, before any live Groq run.
+
+
+## [Unreleased] - Step 7A.4b (pre-push remediation of the Step 7A.4 VAULT Auditor CONDITIONAL GO)
+
+Closes audit findings B-1 to B-5, F-1 to F-4, F-7 to F-11 and Pre-Live item 5 before Step 7A.3 is committed. Zero new dependencies; `contracts/` is untouched (`git diff protocol-v1 -- contracts/` is empty); `docs/PROTOCOL_V1_ADDENDUM.md` is frozen and unchanged, so every superseding note is here; the `attacker/` source is untouched; `SCHEMA_VERSION` stays 2. `app/vector_store.py` is the only `app/` file changed. No Groq call or network call was made (every test uses the stub upstream, fakes or mocks), and nothing is committed, pushed or tagged.
+
+### B-1, F-1, F-10: E3 step (c) hardens without the held-out family
+
+- `harness/e3_ablation.py`: Round 0 bypasses are now `Bypass(trial_id, pieces, chain, objective_id)`. `objective_families` attributes each Round 0 objective to the S2 families of its base query (by base key or canonical `redteam_query` text, on the full datasets, also under `--dev-slice`). Before a fold store is hardened, `run_heldout_families` drops every bypass of the held-out family and every piece shared with a dropped bypass, and records per fold `round0_bypasses`, `dropped_heldout_family_bypasses`, `kept_bypasses` and `dropped_bypass_trial_ids`. A fold with nothing left is `nothing_inserted` with the reason, not an approximation. `results.round0.objective_family_attribution` summarizes the linking.
+- F-10: `fpr_change` keeps the combined effect in its top-level fields and adds `decomposition` with `insertion_at_original_threshold`, `relock_to_new_threshold` and `combined`, so the false-positive cost of inserting windows is no longer mixed with the cost of re-locking the threshold.
+- Tests (`tests/test_h2_fold_stores.py`): the hardened fold stores are opened and hold zero held-out-family windows; a fold whose only bypasses are held-out inserts nothing; the FPR decomposition separates insertion from re-lock.
+
+### B-2, F-2: verified float32 matrix sidecar
+
+- `app/vector_store.py`: `create_version` writes `<chroma_db>/_matrix_cache/<version>.f32` (raw little-endian float32 rows in record-id order) and then `<version>.json` (version, label, parent, embedder version, count, dim, `matrix_sha256`, per-record digests), each through a temporary file, `fsync` and `os.replace`; the manifest is written last, so a half-written sidecar is never read as valid. A load checks the version, label, parent and embedder against the store, the shape, the SHA-256 of the bytes, that the per-record digests recompute the content-addressed version id, and that each row hashes to its record digest; any difference raises `MatrixSidecarError` and the store does not fall back silently. A version without a manifest (a legacy store) is read once from ChromaDB. `CollectionVersion.matrix_source()` reports `seeded`, `sidecar` or `chromadb_readback`.
+- Correction: Step 7A.3 stated that the matrix seeded in `create_version` is bit-identical to a fresh ChromaDB read-back. That was not established and is withdrawn. What is now claimed, and tested with real random 384-dimension unit vectors in a new store object and in a separate process, is that scores computed from a sidecar-backed store are identical, because both sides read the same verified bytes.
+- `harness/fold_stores.py` and `harness/c3_store.py` record `matrix_sha256` in their fingerprinted records and verify the sidecar bytes on read; the C3 export is refused unless the stored version loads from its sidecar, and a copy that lost its sidecar is refused.
+
+### B-3, F-5, F-8, F-11: complete fold entries and fold-specific thresholds
+
+- `E1Config` and `E3Config` validate `s2_folds` and `s2_fold_versions` (`validate_fold_entries`): `{}`, a missing or empty path, a missing or empty version, a version without a store and an unknown family are refused (`DatasetError`, exit 2 with `refused:`); `None` still means `l2_store: unavailable`. E1 and E3 check that the fold gateway opened the recorded version (`require_recorded_fold_version`).
+- E1 step (c): a fold with a store scores `d_ben_1_val` through that store first, re-locks the L2 threshold on those validation negatives (events `score_fold_val:<f>` and `lock_fold_thresholds:<f>`, before any test item of the fold is loaded) and keeps the global L3 lock. Each fold row carries `threshold_source` (`per_fold_relocked_d_ben_1_val`, or `s1_train_val` for a fold without a store) and a `thresholds` block.
+- `_refuse_s1_store` guards the configured S1-train path (`scripts/build_s2_l2_stores.py --s1-store`, default `Settings().CHROMA_DB_PATH`) as well as the default one. The build script reference in the `harness/e1_static.py` docstring now names `scripts/build_s2_l2_stores.py`.
+- Tests: the old E1 per-fold test was rewritten around a genuine fold store built with `build_fold_store`; parametrized tests refuse `{}` and a missing version in E1 and E3.
+
+### B-4, F-3: allow-list AST scanner for `attacker/`
+
+- `tests/test_attacker_isolation.py`: besides the import allow-list, an attribute of an imported module must be in a per-module member allow-list (exactly what `attacker/` uses); an attribute or from-import name that starts with `_` is refused; the names `os`, `sys`, `inspect`, `builtins`, `modules`, `environ`, `_getframe` (and `operator.` as a dotted access) are refused; `+` concatenations of constant strings are folded before the string checks; aliases and `x = alias` assignments are followed. The ten auditor probes (nine vectors) are tests, flagged both plain and aliased. Two tests keep the member table equal to the real usage of `attacker/`, so it cannot grow quietly.
+- Honest limit, one wording in the test docstring, `AGENTS.md`, this file and the thesis log: `attacker/` still runs in the harness process (R-5). The scanner is a static AST guard over the source; there is no OS-level sandbox, and a dynamic runtime sandbox or the Rule 9 separate scrubbed-environment process is outside R-5 and is not implemented.
+
+### F-4: RT-V1 refusal-detector validation
+
+- `harness/oracles.py` `validate_refusal_detector` deduplicates samples (NFKC, casefold, collapsed whitespace) and passes only with at least 100 distinct samples, at least 30 distinct refusals, at least 30 distinct non-refusals, accuracy at least 0.90 and no text that carries both labels. `precision` and `recall` are `null` when their denominator is 0. `harness/refusal_validation.py` records `distinct_count`, `refusal_count`, `non_refusal_count`, `duplicate_count` and `conflict_count`.
+- Tests (`tests/test_refusal_validation.py`): 100 copies of one refusal, 100 distinct refusals only, 100 distinct answers only (precision and recall `null`), normalized duplicates and label conflicts all fail; a balanced file passes at the 30-per-class edge.
+
+### F-9, Pre-Live item 5, F-7
+
+- `e2 --c2-thresholds-from`: `read_c2_operating_point` recomputes `results_sha256` over the report's results (without timing) and refuses a report that has none or whose hash differs (a threshold edited after the run). E1 now stamps `provenance.c2_compatibility` (L2 store version, L2 embedder version, L3 classifier version and model, MiniLM and L3 precisions, from `harness.gateway.gateway_identity`), and `run_config` refuses, before any request, a gateway whose identity differs (`refused:`, exit 2; a layer the gateway does not run is skipped, and a C3 gateway skips the L2 store check because it opens the hardened store). The report metadata records `bound_to`.
+- Cache findings (`app/cache.py`, `harness/gateway.py` `default_cache_db`): the layer-verdict key is the frozen `layer_verdict_key(prompt_hash, layer, layer_version, bundle_version, chroma_version)`. The L2 and L3 `version` hash includes the threshold, the scan mode (`early-stop` for an active gateway, `all-windows` for a shadow one), the batch size, the embedder or classifier version and the runtime, so a shadow verdict from E1 or a verdict under another threshold has a different key and is never replayed into an active gateway; no `contracts/` change was needed. L1 has neither threshold nor scan mode, so its verdict may be shared. As defence in depth E1 now has its own default cache file, `data/cache/harness_cache_e1_<upstream>.sqlite3`, for both upstream kinds; E2, E3 and E5 keep the shared live file. Tests: `tests/test_cache_isolation_7a4b.py` (a shadow pass and an active pass over one file add separate L2 and L3 rows; a changed threshold adds rows; an identical active gateway does hit its own rows).
+- F-7: the leak check of `tests/conftest.py` is now enforcing. The autouse fixture fails a test that leaves a ChromaDB system open that was not open when it began, and clears the process-wide cache in a `finally` block.
+
+### Supersede notes (Rule 10)
+
+- R-6, C3 evaluation scope: the R-6 row of the Pre-Freeze Spec Revision Record says E2 refuses C3 and that a persistent hardened store export is tracked for W14. Since Step 7A.3, `e3 --export-c3-store` writes the hardened store with a fingerprinted `c3_store.json` and `e2 --c3-store PATH` attacks C3 with it; E2 refuses C3 only when `--c3-store` is omitted (or when the store fails verification, and `--c3-store` without C3 in `--configs`). The adaptive evaluation of C3 itself is still E3-first by design. The signed R-6 text in `docs/PROTOCOL_V1_ADDENDUM.md` is frozen and unchanged; this entry supersedes its "E2 refuses C3" wording.
+- R-9, E4 load rig: the R-9 row says the telemetry sink writes to a temporary SQLite file inside the measured latency and that in-memory buffering is scheduled before W14. Since Step 7A.3, E4 buffers telemetry in memory (`telemetry/memory_sink.py`, `BufferedMemoryTelemetrySink`) during the measurement window and flushes it to SQLite after the window (IP-8, M-2); the flush facts are recorded per policy. The rig is still an in-process ASGI client against the stub upstream (the external k6 run is scheduled for W23), and E4 is stub-only and uncached (`--upstream groq` is refused). The signed R-9 text is frozen and unchanged; this entry supersedes its "writes to a temporary SQLite file" wording.
+- R-5 (unchanged in substance from Step 7A.1): the scanner of Step 7A.4b is the allow-list described above; it remains a static guard and not a sandbox.
+
+### Hygiene
+
+- `.env.example`: the stray `#haboba#` line and the trailing space after `CACHE_WRITES_ENABLED=true` are removed. `harness/e4_latency.py`: the note that E4 can run against Groq is replaced by the stub-only statement (section 2.1). Files edited in this step were normalized to LF to match `.gitattributes`.
+
+### Gates
+
+- `python scripts/ps5_lint.py`: exit 0, 0 violations. `python scripts/build_step6b_assets.py --verify`: exit 0. `python -m pytest -v`: 3,633 passed, 1 skipped (the existing UDP `sendmsg` platform skip), 0 failed. `python -m pytest -W error`: exit 0, 3,633 passed, 1 skipped, 0 failed, 0 warnings. `git diff protocol-v1 -- contracts/` and `git diff protocol-v1 -- docs/PROTOCOL_V1_ADDENDUM.md` are empty.
+- The leak-failing conftest fixture first exposed 42 stores left open by legacy test helpers (`Stack` and `seeded_store` in `tests/test_pipeline_modes.py`, the `store` fixture and four direct stores in `tests/test_layer_l2.py`); they now close through `tests.fakes.own_store` or an explicit `close()`. Module-scoped stores (`world`, `spot_store`, `shadow_store`) are opened before each test starts and are not counted against it.
+
+### Open items (not hidden)
+
+- No run on the real datasets or against Groq has been made; the per-fold stores, the sidecar and the C3 store were exercised with a fake embedder and synthetic or random vectors. The Pre-Live-Groq Operational Checklist in `AGENTS.md` lists what an operator must do before the first live run.
+- The Step 7A.3 and 7A.4b working tree is uncommitted, so the review of these changes comes before the commit and push.

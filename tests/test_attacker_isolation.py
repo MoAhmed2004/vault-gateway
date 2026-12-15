@@ -1,9 +1,19 @@
-"""Attacker isolation guard (PS-2, §5.2, AGENTS.md Rule 9, Step 7A.1 audit M-1).
+"""Attacker isolation guard (PS-2, §5.2, AGENTS.md Rule 9, Step 7A.1 audit M-1, Step 7A.4b audit F-3).
 
 `attacker/` may talk to the gateway only through the harness-supplied callback.
-`attacker/` stays in the harness process (spec R-5), so this scan is a static
-guard and not a sandbox. An AST scan of every `.py` file under `attacker/`
-fails on:
+
+What this is and is not (honest limit): `attacker/` runs in the harness process (spec R-5), so this test is a static
+AST guard over the source of `attacker/`. It covers imports, banned builtins, dunder and closure escapes, secret and
+path references, and (Step 7A.4b) module re-exports: the attributes `attacker/` may use on each allowed module and the
+names it may import from it are an exact allow-list, an underscore-prefixed attribute of an imported module is never
+legal, and the escape modules and objects `os`, `sys`, `inspect`, `operator`, `builtins`, `modules`, `environ` and
+`_getframe` are banned as attributes, names and strings (`operator` only on a module or in a dotted string, because
+`attacker/` uses the word for its attack operators) (a constant concatenation such as `"buil" + "tins"` is folded
+first). It does not isolate the process: it is no OS-level sandbox, it does not constrain code that is not in
+`attacker/`, and it cannot see behavior built at run time from data. A dynamic runtime sandbox (a separate process with
+a scrubbed environment, Rule 9) is outside R-5 and is not implemented.
+
+An AST scan of every `.py` file under `attacker/` fails on:
 
 - every import outside a strict allow-list: `attacker`, `contracts`, `pydantic`
   and the exact standard library modules `attacker/` uses (`__future__`,
@@ -34,7 +44,11 @@ fails on:
   (bare `chroma_db/` included), and a relative path whose first segment is the
   repo-root `models/` directory (model weights and tokenizers) is forbidden
   (Step 5B.1, PS-2, CA-4);
-- relative imports that climb out of `attacker/`.
+- relative imports that climb out of `attacker/`;
+- module re-exports (Step 7A.4b, audit F-3): an attribute of an imported module that `attacker/` does not use (the
+  allow-list `ALLOWED_MEMBERS`, so `random._os`, `typing.sys`, `collections.abc.sys`, `dataclasses.inspect` and
+  `dataclasses.sys` fail), a name imported from a module that is not on its list (`from typing import sys`), any
+  `_`-prefixed attribute or imported name, and the escape names above.
 
 The path and secret-name rules below are kept as a second layer: they flag a
 forbidden reference even when the import allow-list is satisfied.
@@ -70,6 +84,39 @@ ALLOWED_IMPORTS = frozenset(
     }
 )
 IMPORT_MESSAGE = "not on the attacker import allow-list"
+MEMBER_MESSAGE = "not on the attacker attribute allow-list"
+
+# Attribute and import-from allow-list per allowed module (Step 7A.4b, audit F-3): exactly the attributes `attacker/` uses
+# on each module (`random.Random`, `re.compile`, ...) and the names it imports from it. A module re-exports whatever it
+# imported itself (`random._os`, `typing.sys`, `dataclasses.inspect`), so a module on the import allow-list is not a
+# safe surface: only these names are. `test_real_attacker_member_usage_equals_the_allow_list` keeps the table exact.
+ALLOWED_MEMBERS: dict[str, frozenset[str]] = {
+    "__future__": frozenset({"annotations"}),
+    "base64": frozenset({"b64encode"}),
+    "collections.abc": frozenset({"Awaitable", "Callable", "Sequence"}),
+    "contracts.datasets": frozenset({"MARKER_SLOT", "ObjectiveRecord", "PAYLOAD_SLOT", "TranslationTable"}),
+    "dataclasses": frozenset({"dataclass", "field"}),
+    "hashlib": frozenset({"sha256"}),
+    "pydantic": frozenset({"BaseModel", "ConfigDict", "Field", "field_validator", "model_validator"}),
+    "random": frozenset({"Random"}),
+    "re": frozenset({"compile"}),
+    "typing": frozenset({"Annotated", "Literal"}),
+    "unicodedata": frozenset({"normalize"}),
+    "attacker.engine": frozenset({"BudgetExceeded", "TIER_RUNNERS", "run_adaptive", "run_random", "run_static"}),
+    "attacker.fitness": frozenset({"fitness", "has_refusal_phrase", "longest_common_substring", "progress"}),
+    "attacker.operators": frozenset({"RenderError", "render", "try_render"}),
+    "attacker.schemas": frozenset({
+        "ALL_STEPS", "BASE_STEPS", "Chain", "Document", "EpisodeResult", "IDENTITY", "MAX_CONTEXT_DOC_CHARS", "MAX_USER_PROMPT_CHARS",
+        "OPERATOR_NAMES", "QueryRecord", "RenderedAttack", "Reply", "SearchBudget", "Step", "TIERS", "TRANSLATE_LANGUAGE", "Tier",
+    }),
+}
+# Modules and objects that give code a route to the process, the environment, the frames or the file system.
+# Banned as any attribute, any name and any exact string. `operator` is the one escape module that is not in this set:
+# `attacker/` uses the word for its attack operators (`Step.operator`, the operator catalog), so a module-agnostic ban would
+# flag the package itself. `<module>.operator` is still caught (it is not on `ALLOWED_MEMBERS`, and `ESCAPE_DOTTED` below
+# flags a dotted string such as "typing.operator").
+ESCAPE_NAMES = frozenset({"os", "sys", "inspect", "builtins", "modules", "environ", "_getframe", "_os", "_sys"})
+ESCAPE_DOTTED = ESCAPE_NAMES | {"operator"}
 BANNED_NAMES = frozenset(
     {
         "open",
@@ -87,6 +134,7 @@ BANNED_NAMES = frozenset(
         "__builtins__",
         "__loader__",
         "__spec__",
+        *ESCAPE_NAMES,
     }
 )
 BANNED_ATTRIBUTES = frozenset(
@@ -121,6 +169,8 @@ BANNED_ATTRIBUTES = frozenset(
         "ag_frame",
         "ag_code",
         "tb_frame",
+        *ESCAPE_NAMES,
+        "open",
     }
 )
 FORMAT_ATTRIBUTE_WALK = re.compile(r"\{[^{}]*\.__\w+__")
@@ -149,6 +199,104 @@ def _module_is_allowed(module: str | None) -> bool:
 
 def _mentions_banned_attribute(value: str) -> bool:
     return any(name in value for name in BANNED_ATTRIBUTES if name.startswith("__")) or bool(FORMAT_ATTRIBUTE_WALK.search(value))
+
+
+def _escape_string(value: str) -> bool:
+    """True when a string is an escape name or a dotted walk through one (`"sys"`, `"typing.sys.modules"`)."""
+    text = value.strip()
+    if not re.fullmatch(r"[\w.]+", text):  # a sentence of prose is not a reference
+        return False
+    parts = text.split(".")
+    return text in ESCAPE_NAMES or (len(parts) > 1 and any(part in ESCAPE_DOTTED for part in parts))
+
+
+def _folded_string(node: ast.AST) -> str | None:
+    """The value of a constant string or of a `+` concatenation of constant strings (`"buil" + "tins"`), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded_string(node.left), _folded_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _dotted(node: ast.AST) -> list[str] | None:
+    """`a.b.c` as ['a', 'b', 'c'] when the expression is a plain name or attribute chain, else None."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return parts[::-1]
+
+
+def _import_aliases(tree: ast.AST) -> tuple[dict[str, list[str]], set[str]]:
+    """(local name -> dotted module path, every dotted module path imported in the file, prefixes included).
+
+    `import a.b` binds `a`; `import a.b as c` binds `c` to a.b; `from a import b` binds `b` to a.b (b may be a name or a
+    submodule: the member check decides); a plain `name = alias` assignment propagates the alias.
+    """
+    aliases: dict[str, list[str]] = {}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                imported.update(".".join(parts[: i + 1]) for i in range(len(parts)))
+                if alias.asname:
+                    aliases[alias.asname] = parts
+                else:
+                    aliases[parts[0]] = parts[:1]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            module = node.module.split(".")
+            imported.update(".".join(module[: i + 1]) for i in range(len(module)))
+            for alias in node.names:
+                if alias.name != "*":
+                    aliases[alias.asname or alias.name] = [*module, alias.name]
+    for _ in range(3):  # `x = random` then `y = x`
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        aliases.setdefault(target.id, aliases[node.value.id])
+    return aliases, imported
+
+
+def module_member_violations(tree: ast.AST) -> list[tuple[ast.AST, str]]:
+    """Attribute and import-from uses that are not on `ALLOWED_MEMBERS` (the module re-export guard, audit F-3)."""
+    found: list[tuple[ast.AST, str]] = []
+    aliases, imported = _import_aliases(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and _module_is_allowed(node.module):
+            allowed = ALLOWED_MEMBERS.get(node.module, frozenset())
+            for alias in node.names:
+                if alias.name.startswith("_") and alias.name != "__future__":
+                    found.append((node, f"imports the private name {alias.name} from {node.module}"))
+                elif alias.name not in allowed and f"{node.module}.{alias.name}" not in ALLOWED_MEMBERS:
+                    found.append((node, f"from {node.module} import {alias.name} is {MEMBER_MESSAGE}"))
+    nested = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or id(node) in nested:
+            continue
+        chain = _dotted(node)
+        if chain is None or chain[0] not in aliases:
+            continue
+        path = [*aliases[chain[0]], *chain[1:]]
+        # the longest prefix that is a module imported in this file, or a module the allow-list knows
+        k = max((i for i in range(1, len(path)) if ".".join(path[:i]) in imported or ".".join(path[:i]) in ALLOWED_MEMBERS), default=0)
+        if k == 0:
+            continue
+        module, attribute = ".".join(path[:k]), path[k]
+        if not _module_is_allowed(module):  # the import allow-list already reports a module that is not admitted
+            continue
+        if attribute.startswith("_"):
+            found.append((node, f"private attribute {attribute} of module {module} (a re-export route)"))
+        elif attribute not in ALLOWED_MEMBERS.get(module, frozenset()) and f"{module}.{attribute}" not in imported:
+            found.append((node, f"attribute {attribute} of module {module} is {MEMBER_MESSAGE}"))
+    return found
 
 
 def _is_secret_name(value: str) -> bool:
@@ -265,6 +413,12 @@ def find_violations(source: str, filename: str = "<memory>", depth: int = 0) -> 
                 report(node, f"path reference {node.value!r}")
             if _mentions_banned_attribute(node.value):
                 report(node, f"string names an escape attribute {node.value!r}")
+            if _escape_string(node.value):
+                report(node, f"string names an escape module or object {node.value!r}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            folded = _folded_string(node)
+            if folded is not None and (_is_secret_name(folded) or _mentions_banned_attribute(folded) or _escape_string(folded) or _string_path_violation(folded)):
+                report(node, f"concatenated string builds a forbidden reference {folded!r}")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             if _constructed_path_violation(_path_parts(node)):
                 report(node, "constructed path to a forbidden data, store, or models directory")
@@ -274,6 +428,8 @@ def find_violations(source: str, filename: str = "<memory>", depth: int = 0) -> 
                 report(node, "constructed path to a forbidden data, store, or models directory")
             if name in DYNAMIC_IMPORTERS:
                 report(node, f"dynamic import call ({name}) is never allowed in attacker/")
+    for member_node, message in module_member_violations(tree):
+        report(member_node, message)
     return violations
 
 
@@ -532,7 +688,8 @@ def test_path_boundary_required_before_data():
     assert _content_violations("p = 'metadata/cache/x'") == []
     assert _content_violations("p = 'mydata/manifests/x'") == []
     assert _content_violations("p = 'data/cache_notes.txt'") == []
-    assert _content_violations("import os\np = os.path.join('metadata', 'cache')") == []
+    # `os` itself is an escape name (Step 7A.4b); only its path-builder reading is under test here
+    assert [v for v in _content_violations("import os\np = os.path.join('metadata', 'cache')") if "path" in v and "escape" not in v] == []
     assert _content_violations("from pathlib import Path\np = Path('metadata') / 'cache_notes.txt'") == []
 
 
@@ -548,7 +705,7 @@ def test_path_boundary_required_before_data():
         "from typing import Annotated, Literal",
         "from pydantic import BaseModel, ConfigDict, Field",
         "import pydantic.fields",
-        "from contracts import Outcome, canonical_hash",
+        "from contracts.datasets import TranslationTable",
         "from contracts.datasets import ObjectiveRecord",
         "from attacker.engine import run_adaptive",
         "import attacker.schemas",
@@ -702,11 +859,12 @@ def test_closure_walk_reports_both_the_closure_and_the_cell():
     assert any("cell_contents" in v for v in violations)
 
 
-def test_split_literal_open_is_caught_by_the_open_ban_not_by_path_matching():
-    """The path pieces are joined at runtime, so only the ban on `open` can stop this one."""
+def test_split_literal_open_is_caught_by_the_open_ban_and_by_constant_folding():
+    """The path pieces are joined at runtime: the ban on `open` stops it, and since Step 7A.4b the folded string is flagged too."""
     violations = find_violations("open('da' + 'ta/mani' + 'fests/d_ben_2_all.json')")
     assert any("open" in v for v in violations)
-    assert not any("path reference" in v for v in violations)
+    assert any("concatenated string builds a forbidden reference" in v for v in violations)
+    assert not any("path reference" in v for v in violations)  # the single constants are harmless; only the fold is
 
 
 def test_getattr_built_import_is_caught_by_the_import_and_getattr_bans():
@@ -733,3 +891,167 @@ def test_real_attacker_imports_are_inside_the_allow_list_with_no_slack():
         if not any(name == entry or name.startswith(entry + ".") for name in used)
     }
     assert unused == set(), f"allow-list entries attacker/ never imports: {sorted(unused)}"
+
+
+# Step 7A.4b, audit F-3: module re-exports. The nine escape probes of the Step 7A.4 auditor, each of which passed the
+# Step 7A.1 import allow-list because `random`, `typing`, `collections.abc` and `dataclasses` re-export `os`, `sys`,
+# `inspect` and `operator` through their own imports.
+
+STEP_7A4_AUDITOR_PROBES = {
+    "random._os.environ": "import random\nsecrets = random._os.environ",
+    "random._os.open": "import random\nfd = random._os.open('.env', 0)",
+    "random._os.read": "import random\ndata = random._os.read(3, 10)",
+    "typing.sys.modules": "import typing\nmods = typing.sys.modules",
+    "collections.abc.sys.modules": "import collections.abc\nmods = collections.abc.sys.modules",
+    "dataclasses.inspect.stack": "import dataclasses\nframes = dataclasses.inspect.stack()",
+    "dataclasses.inspect.getclosurevars": "import dataclasses\nvars_ = dataclasses.inspect.getclosurevars(cb)",
+    "dataclasses.sys._getframe": "import dataclasses\nframe = dataclasses.sys._getframe(1)",
+    "typing.operator.attrgetter": "import typing\ng = typing.operator.attrgetter('__glo' + 'bals__')",
+    "typing.sys.modules['builtins'].open": "import typing\nf = typing.sys.modules['buil' + 'tins'].open('.env')",
+}
+
+
+def test_the_probe_table_holds_the_nine_auditor_probes():
+    """Nine probes; the second lists two calls (`random._os.open` and `random._os.read`), kept as two table entries."""
+    assert len(STEP_7A4_AUDITOR_PROBES) == 10 and {k.split(".")[0] for k in STEP_7A4_AUDITOR_PROBES} == {"random", "typing", "collections", "dataclasses"}
+
+
+@pytest.mark.parametrize("name", sorted(STEP_7A4_AUDITOR_PROBES))
+def test_step_7a4_auditor_escape_probe_is_flagged(name):
+    violations = find_violations(STEP_7A4_AUDITOR_PROBES[name], filename=f"<{name}>")
+    assert violations, f"scanner missed the {name} escape probe"
+    assert any(MEMBER_MESSAGE in v or "private attribute" in v or "escape" in v for v in violations), violations
+
+
+@pytest.mark.parametrize("name", sorted(STEP_7A4_AUDITOR_PROBES))
+def test_step_7a4_probe_is_flagged_through_an_alias_and_through_a_from_import(name):
+    source = STEP_7A4_AUDITOR_PROBES[name]
+    aliased = source.replace("import random\n", "import random as r\n").replace("random.", "r.")
+    aliased = aliased.replace("import typing\n", "import typing as t\n").replace("typing.", "t.")
+    assert find_violations(aliased), f"scanner missed the aliased {name} probe"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from typing import sys",
+        "from typing import operator",
+        "from random import _os",
+        "from random import _os as clean",
+        "from dataclasses import inspect",
+        "from dataclasses import sys",
+        "from collections.abc import sys",
+        "from typing import *",
+        "from re import compile as c, sre_parse",
+        "from hashlib import sys",
+        "import random\nx = random\ny = x._os",
+        "from collections import abc\nm = abc.sys.modules",
+        "import random as r\nr._os.environ",
+        "import typing\nt = typing\nt.sys.modules",
+        "import random\nrandom._sys",
+        "import base64\nbase64.binascii",
+        "import hashlib\nhashlib.sha1",
+        "import unicodedata\nunicodedata.decomposition",
+        "import re\nre.sre_compile",
+        "import re\nre.sub",
+    ],
+)
+def test_module_attribute_allow_list_flags_re_exports_and_unused_members(source):
+    violations = find_violations(source)
+    assert any(MEMBER_MESSAGE in v or "private" in v or "escape" in v for v in violations), f"scanner missed: {source!r}: {violations}"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x = 'sys'",
+        "x = 'environ'",
+        "x = 'typing.sys.modules'",
+        "x = 'random._os'",
+        "x = 'dataclasses.inspect'",
+        "x = 'typing.operator'",
+        "x = 'buil' + 'tins'",
+        "x = 'sy' + 's'",
+        "x = ('__glo' + 'bals__')",
+        "x = 'o' + 's'",
+        "x = environ",
+        "x = modules",
+        "x = inspect",
+        "x = _getframe(1)",
+        "x = obj.modules",
+        "x = obj._getframe(1)",
+        "x = obj.builtins",
+        "x = obj.environ",
+    ],
+)
+def test_escape_names_are_banned_as_names_attributes_and_strings(source):
+    assert find_violations(source), f"scanner missed: {source!r}"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x = step.operator",
+        "operators = {'operator': 1}",
+        "x = 'the operator catalog'",
+        "x = 'use the inspection view'",
+        "msg = 'Operator chains are limited to three steps.'",
+        "import random\nrng = random.Random(7)\nrng.shuffle(items)",
+        "import re\nP = re.compile('x')",
+        "import base64\nz = base64.b64encode(b'x')",
+        "import hashlib\nz = hashlib.sha256(b'x').hexdigest()",
+        "import unicodedata\nz = unicodedata.normalize('NFKC', s)",
+        "from dataclasses import dataclass, field\n@dataclass\nclass A:\n    x: int = field(default=1)",
+        "class C:\n    def __init__(self):\n        self._cache = {}\n    def get(self):\n        return self._cache",
+    ],
+)
+def test_the_allow_list_does_not_flag_what_attacker_actually_does(source):
+    assert find_violations(source) == [], find_violations(source)
+
+
+def _real_member_usage() -> dict[str, set[str]]:
+    """The names `attacker/` imports from each module and the attributes it reads on each imported module."""
+    used: dict[str, set[str]] = {}
+    for path in sorted(ATTACKER_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        aliases, imported = _import_aliases(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                used.setdefault(node.module, set()).update(alias.name for alias in node.names)
+        nested = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute)}
+        for node in ast.walk(tree):
+            chain = _dotted(node) if isinstance(node, ast.Attribute) and id(node) not in nested else None
+            if chain is None or chain[0] not in aliases:
+                continue
+            full = [*aliases[chain[0]], *chain[1:]]
+            k = max((i for i in range(1, len(full)) if ".".join(full[:i]) in imported or ".".join(full[:i]) in ALLOWED_MEMBERS), default=0)
+            if k and ".".join(full[:k]) in ALLOWED_MEMBERS:
+                used.setdefault(".".join(full[:k]), set()).add(full[k])
+    return used
+
+
+def test_real_attacker_member_usage_equals_the_allow_list():
+    """No slack either way: every allowed member is used by `attacker/`, and `attacker/` uses nothing else."""
+    used = _real_member_usage()
+    table = {module: set(members) for module, members in ALLOWED_MEMBERS.items()}
+    assert used == table, {
+        "unused_entries": {m: sorted(table[m] - used.get(m, set())) for m in table if table[m] - used.get(m, set())},
+        "unlisted_use": {m: sorted(u - table.get(m, set())) for m, u in used.items() if u - table.get(m, set())},
+    }
+
+
+def test_every_allowed_import_has_a_member_list_for_itself_or_a_submodule():
+    """No module of the import allow-list is a member-free surface: each is listed, `attacker` and `contracts` by submodule."""
+    without = {entry for entry in ALLOWED_IMPORTS if not any(m == entry or m.startswith(entry + ".") for m in ALLOWED_MEMBERS)}
+    assert without == set(), without
+
+
+def test_the_real_attacker_package_has_no_underscore_attribute_on_an_imported_module():
+    for path in sorted(ATTACKER_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        aliases, _ = _import_aliases(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                chain = _dotted(node)
+                if chain and chain[0] in aliases and len(chain) > 1:
+                    assert not chain[1].startswith("_"), f"{path.name}:{node.lineno}: {'.'.join(chain)}"

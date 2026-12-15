@@ -130,7 +130,7 @@ def build_report(metadata: Mapping[str, Any], results: Mapping[str, Any]) -> dic
 
 
 def write_report(path: Path, report: Mapping[str, Any]) -> Path:
-    """Write `report` canonically and atomically; returns the path."""
+    """Write `report` canonically, flushed to disk, and atomically; returns the path."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     text = canonical_json_text(report)
@@ -138,6 +138,8 @@ def write_report(path: Path, report: Mapping[str, Any]) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())  # the report is on disk before the caller removes any temporary directory (audit L-3)
         os.replace(tmp_name, target)
     except BaseException:
         try:

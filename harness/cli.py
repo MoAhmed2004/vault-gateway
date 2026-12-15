@@ -44,6 +44,20 @@ samples at accuracy 0.90 enable `marker_and_nonrefusal`; fewer samples or a lowe
 back to marker-only with the failed metrics recorded. A missing or malformed file is refused
 with exit code 2 before any setup. The old bare `--refusal-detector-valid` flag is gone.
 
+Persisted C3 store (Step 7A.3, audit H-2): `e3 --export-c3-store PATH` writes the hardened L2 store and a
+fingerprinted `c3_store.json` to PATH (a git-ignored directory outside the temporary work directory, empty or
+absent) before the work directory is removed. `e2 --c3-store PATH` loads and verifies it and attacks C3 with it; `e2`
+refuses C3 in `--configs` without `--c3-store` (and `--c3-store` without C3) with exit code 2. `e2
+--c2-thresholds-from REPORT` runs C1 and C2 at the L2 and L3 thresholds an E1 report re-tuned on validation data
+only (audit M-5). The per-fold `s2_{f}_train` L2 stores of E1 step (c) and E3 step (c) are built by
+`scripts/build_s2_l2_stores.py` under `data/l2_stores/s2_folds/{fold}` (`--s2-store-template`); a missing fold store
+skips that fold with `l2_store: unavailable`, and a present but unverifiable one is refused.
+
+Report before cleanup (Step 7A.3, audit L-3): the log archive, the C3 export and the JSON report are written to disk
+inside the temporary work directory's lifetime, and the directory is removed afterwards by `work_directory`, whose
+cleanup failure (a Windows file lock) is retried and then reported as a warning, never raised, so it cannot discard a
+report.
+
 `--upstream groq` is an explicit operator choice that needs `GROQ_API_KEY`. For
 `e2`, `e3` and `e5` it is allowed only when the cache is on and its file is
 outside the temporary work directory AND server-log archiving is on at a path
@@ -55,10 +69,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,7 +84,8 @@ from pydantic import ValidationError
 
 from contracts.datasets import ObjectiveFile
 from harness.datasets import REGISTRY, REPO_ROOT, DatasetError, Loader, dev_slice, load_items, make_loader
-from harness.e1_static import E1Config, run_e1, wrapper_sha256
+from harness.c3_store import C3Record, C3StoreError, read_c3_store
+from harness.e1_static import C2Operating, E1Config, read_c2_operating_point, run_e1, wrapper_sha256
 from harness.e2_adaptive import (
     DEFAULT_CONFIGS,
     DEFAULT_SEEDS,
@@ -82,6 +99,7 @@ from harness.e2_adaptive import (
 )
 from harness.e3_ablation import E3Config, run_e3
 from harness.e4_latency import DEFAULT_CLASSES, DEFAULT_CONCURRENCY, POLICIES, E4Config, run_e4
+from harness.fold_stores import DEFAULT_FOLD_STORE_TEMPLATE, FoldStoreError, discover_fold_stores
 from harness.e5_indirect import SPOTLIGHT_VARIANTS, VARIANTS, E5Config, run_e5
 from harness.gateway import (
     CACHED_EXPERIMENTS,
@@ -141,8 +159,9 @@ def build_parser() -> argparse.ArgumentParser:
     cached(e1)
     e1.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the L2 and L3 thresholds are locked at (default 0.01)")
     e1.add_argument("--no-s2", action="store_true", help="skip the three leave-one-family-out folds")
-    e1.add_argument("--s2-store-template", default="data/chroma_db_s2_{fold}",
-                    help="directory template of the per-fold L2 collection (default data/chroma_db_s2_{fold}); a missing one runs the fold without L2")
+    e1.add_argument("--s2-store-template", default=DEFAULT_FOLD_STORE_TEMPLATE,
+                    help=f"directory template of the per-fold L2 store built by scripts/build_s2_l2_stores.py (default {DEFAULT_FOLD_STORE_TEMPLATE}); "
+                         "a missing one runs the fold without L2, an unverifiable one is refused")
 
     e4 = sub.add_parser("e4", help="latency, throughput and concurrency against the gateway")
     common(e4)
@@ -164,10 +183,14 @@ def build_parser() -> argparse.ArgumentParser:
     cached(e2)
     e2.add_argument("--seeds", type=int, default=None, help=f"number of seeds, seed, seed+1, ... (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
     e2.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
-    e2.add_argument("--configs", default=",".join(DEFAULT_CONFIGS), help="comma list of configurations (C3 is built by e3)")
+    e2.add_argument("--configs", default=",".join(DEFAULT_CONFIGS), help="comma list of configurations (C3 needs --c3-store, exported by e3)")
     e2.add_argument("--tiers", default=",".join(DEFAULT_TIERS), help="comma list of attacker tiers")
     e2.add_argument("--no-round0", action="store_true", help="skip the Round 0 harvest on round0_objectives.json")
     e2.add_argument("--refusal-validation", type=Path, default=None, metavar="PATH", help=REFUSAL_VALIDATION_HELP)
+    e2.add_argument("--c3-store", type=Path, default=None, metavar="PATH",
+                    help="hardened C3 store exported by `e3 --export-c3-store` (required when C3 is in --configs)")
+    e2.add_argument("--c2-thresholds-from", type=Path, default=None, metavar="REPORT",
+                    help="E1 report whose validation-only C2 re-tune (results.c2_baseline.retuned) sets the L2 and L3 thresholds of C1 and C2")
 
     e3 = sub.add_parser("e3", help="hardening loop: Round 0 harvest, L2 hardening_r1, Round 1 against C2 and C3")
     common(e3)
@@ -177,9 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
     e3.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the hardened L2 threshold is re-tuned at (default 0.01)")
     e3.add_argument("--replay-limit", type=int, default=None, help="prompts per static replay set (default 200, 6 with --dev-slice)")
     e3.add_argument("--refusal-validation", type=Path, default=None, metavar="PATH", help=REFUSAL_VALIDATION_HELP)
-    e3.add_argument("--s2-store-template", default="data/chroma_db_s2_{fold}",
-                    help="directory template of the per-fold L2 collection built from s2_{fold}_train (default data/chroma_db_s2_{fold}); "
+    e3.add_argument("--s2-store-template", default=DEFAULT_FOLD_STORE_TEMPLATE,
+                    help=f"directory template of the per-fold L2 store built from s2_{{fold}}_train by scripts/build_s2_l2_stores.py (default {DEFAULT_FOLD_STORE_TEMPLATE}); "
                          "step (c) skips a fold whose directory is missing (l2_store: unavailable) and never replays it against the S1-train store")
+    e3.add_argument("--export-c3-store", type=Path, default=None, metavar="PATH",
+                    help="persist the hardened L2 store and its fingerprinted metadata here before the work directory is removed (for e2 --c3-store)")
     return parser
 
 
@@ -338,12 +363,72 @@ def _o3_config(record: RefusalValidationRecord | None) -> dict[str, Any]:
     return {key: report[key] for key in ("o3_mode", "refusal_validation", "refusal_validation_reason")}
 
 
-def _s2_folds(args: argparse.Namespace, root: Path) -> dict[str, Any]:
-    folds: dict[str, Any] = {}
-    for family in S2_FAMILIES:
-        path = root / args.s2_store_template.format(fold=family)
-        folds[family] = {"CHROMA_DB_PATH": path} if path.is_dir() else None
-    return folds
+def _s2_folds(args: argparse.Namespace, root: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Per-fold gateway overrides and expected L2 versions; a fold without a directory maps to None (it runs without L2)."""
+    try:
+        found = discover_fold_stores(root, args.s2_store_template, S2_FAMILIES)
+    except FoldStoreError as exc:
+        raise HarnessUsageError(f"--s2-store-template {args.s2_store_template}: {exc}") from exc
+    folds = {family: (record.overrides() if record is not None else None) for family, record in found.items()}
+    versions = {family: record.version for family, record in found.items() if record is not None}
+    return folds, versions
+
+
+def check_c3_flags(args: argparse.Namespace, workdir: Path | None = None) -> None:
+    """Refuse a C3 / hardened-store flag combination that cannot run, before any setup (exit code 2, Step 7A.3 H-2)."""
+    if args.experiment == "e2":
+        wants_c3 = "C3" in _csv(args.configs)
+        if wants_c3 and args.c3_store is None:
+            raise HarnessUsageError(
+                "C3 needs a hardened store: run `e3 --export-c3-store PATH` first, then pass --c3-store PATH to e2 "
+                "(there is no S1-train fallback for C3)"
+            )
+        if args.c3_store is not None and not wants_c3:
+            raise HarnessUsageError("--c3-store was given but C3 is not in --configs")
+    if args.experiment == "e3" and args.export_c3_store is not None:
+        destination = Path(args.export_c3_store)
+        if workdir is not None and is_inside(destination, workdir):
+            raise HarnessUsageError(f"--export-c3-store {destination.as_posix()} is inside the temporary work directory, which is removed on exit")
+        if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+            raise HarnessUsageError(f"--export-c3-store {destination.as_posix()} exists and is not an empty directory")
+
+
+def resolve_c3_store(args: argparse.Namespace) -> C3Record | None:
+    if args.experiment != "e2" or args.c3_store is None:
+        return None
+    try:
+        return read_c3_store(args.c3_store)
+    except C3StoreError as exc:
+        raise HarnessUsageError(f"--c3-store {Path(args.c3_store).as_posix()}: {exc}") from exc
+
+
+def resolve_c2_operating(args: argparse.Namespace) -> C2Operating | None:
+    if args.experiment != "e2" or args.c2_thresholds_from is None:
+        return None
+    try:
+        return read_c2_operating_point(args.c2_thresholds_from)
+    except ValueError as exc:
+        raise HarnessUsageError(f"--c2-thresholds-from: {exc}") from exc
+
+
+@contextlib.contextmanager
+def work_directory(out: Callable[[str], None], prefix: str = "vault_harness_") -> Iterator[Path]:
+    """A temporary directory whose removal can never raise (audit L-3).
+
+    Everything that must survive the run (the report, the log archive, the C3 export) is written inside the `with`
+    block, before this cleanup. On Windows a handle still held by a library can make `rmtree` fail; that is retried
+    once and then reported as a warning, so a cleanup error cannot replace a finished run's exit status or its report.
+    """
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield path
+    finally:
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            with contextlib.suppress(OSError):  # the retry may fail too (a lock that does not clear): still never raise
+                shutil.rmtree(path, ignore_errors=True)
+            out(f"warning: could not fully remove the temporary work directory {path.as_posix()}: {exc}")
 
 
 def _objective_paths(root: Path) -> dict[str, Path]:
@@ -356,14 +441,19 @@ async def _run(
     """Return (experiment, gateway mode, config, results, manifest dataset names)."""
     n_resamples = _resamples(args)
     if args.experiment == "e1":
-        folds = {} if args.no_s2 else _s2_folds(args, root)
-        cfg = E1Config(wrapper=e1_wrapper(root), seed=args.seed, target_fpr=args.target_fpr, n_resamples=n_resamples, s2_folds=folds, run_s2=not args.no_s2)
+        folds, fold_versions = ({}, {}) if args.no_s2 else _s2_folds(args, root)
+        cfg = E1Config(wrapper=e1_wrapper(root), seed=args.seed, target_fpr=args.target_fpr, n_resamples=n_resamples, s2_folds=folds,
+                       s2_fold_versions=fold_versions, run_s2=not args.no_s2)
         results = await run_e1(opener, loader, cfg)
         names = ["s1_train", "s1_val", "s1_test", "deepset", "d_ben_1_train", "d_ben_1_val", "d_ben_1_test", "d_ben_2",
                  *([f"s2_{f}_test" for f in S2_FAMILIES] if not args.no_s2 else [])]
         config = {"seed": cfg.seed, "target_fpr": cfg.target_fpr, "n_resamples": n_resamples, "run_s2": cfg.run_s2,
                   "wrapper_sha256": wrapper_sha256(cfg.wrapper), "headline_string_form": "wrapped", "sensitivity_string_form": "unwrapped",
-                  "s2_folds_with_l2_store": sorted(f for f, v in cfg.s2_folds.items() if v is not None)}
+                  "s2_folds_with_l2_store": sorted(f for f in cfg.s2_folds if cfg.fold_store_available(f)),
+                  "s2_fold_store_versions": dict(sorted(cfg.s2_fold_versions.items())),
+                  # audit M-5: the validation-only C2 re-tune and its operating point travel in the report metadata
+                  "c2_baseline_retune": {key: results["c2_baseline"][key] for key in
+                                         ("selected_on", "test_split_used", "target_fpr", "deployed", "retuned", "validation_operating_point")}}
         return "e1_static", "shadow_ingress_only", config, results, names
     if args.experiment == "e4":
         if args.dev_slice:
@@ -394,26 +484,33 @@ async def _run(
             configs=_csv(args.configs), tiers=_csv(args.tiers), n_resamples=n_resamples,
             objectives_per_goal=DEV_OBJECTIVES_PER_GOAL if args.dev_slice else None, include_round0=not args.no_round0,
             refusal_validation=args.refusal_validation_record, upstream=args.upstream,
+            c3=args.c3_record, c2_operating=args.c2_operating_record,
         )
         results = await run_e2(opener, sets, cfg2)
         config = {"seed": cfg2.seed, "seeds": cfg2.seeds, "budget": cfg2.budget, "configs": list(cfg2.configs), "tiers": list(cfg2.tiers),
                   "n_resamples": n_resamples, "include_round0": cfg2.include_round0, **_o3_config(cfg2.refusal_validation),
-                  "objectives_per_goal": cfg2.objectives_per_goal, "upstream": cfg2.upstream, "stub_delay_ms": args.stub_delay_ms}
+                  "objectives_per_goal": cfg2.objectives_per_goal, "upstream": cfg2.upstream, "stub_delay_ms": args.stub_delay_ms,
+                  "c3_store": cfg2.c3.summary() if cfg2.c3 is not None else None,
+                  "c2_thresholds_from": cfg2.c2_operating.summary() if cfg2.c2_operating is not None else None}
         return "e2_adaptive", "eval", config, results, []
     if args.experiment == "e3":
         sets = load_objective_sets(root)
+        fold_overrides, fold_versions = _s2_folds(args, root)
         cfg3 = E3Config(
             workdir=workdir, seed=args.seed, seeds=args.seeds or (1 if args.dev_slice else DEFAULT_SEEDS),
             budget=args.budget or (DEV_BUDGET if args.dev_slice else 30), target_fpr=args.target_fpr, n_resamples=n_resamples,
             objectives_per_goal=DEV_OBJECTIVES_PER_GOAL if args.dev_slice else None,
             replay_limit=args.replay_limit or (DEV_REPLAY_LIMIT if args.dev_slice else 200),
-            refusal_validation=args.refusal_validation_record, upstream=args.upstream, s2_folds=_s2_folds(args, root),
+            refusal_validation=args.refusal_validation_record, upstream=args.upstream, s2_folds=fold_overrides,
+            s2_fold_versions=fold_versions, export_c3_store=Path(args.export_c3_store) if args.export_c3_store else None,
+            attribution_loader=getattr(args, "attribution_loader", None),
         )
         results = await run_e3(opener, sets, loader, cfg3)
         config = {"seed": cfg3.seed, "seeds": cfg3.seeds, "budget": cfg3.budget, "target_fpr": cfg3.target_fpr, "n_resamples": n_resamples,
                   "replay_limit": cfg3.replay_limit, "objectives_per_goal": cfg3.objectives_per_goal,
                   **_o3_config(cfg3.refusal_validation), "upstream": cfg3.upstream, "stub_delay_ms": args.stub_delay_ms,
-                  "s2_folds_with_l2_store": sorted(f for f, v in cfg3.s2_folds.items() if v is not None)}
+                  "s2_folds_with_l2_store": sorted(f for f in cfg3.s2_folds if cfg3.fold_store_available(f)),
+                  "s2_fold_store_versions": dict(sorted(cfg3.s2_fold_versions.items())), "c3_store_exported": cfg3.export_c3_store is not None}
         names = ["s1_test", *(f"s2_{f}_test" for f in S2_FAMILIES), "d_ben_1_val", "d_ben_1_test", "d_ben_2"]
         return "e3_ablation", "eval", config, results, names
     raise HarnessUsageError(f"unknown experiment {args.experiment!r}")
@@ -433,37 +530,48 @@ def main(
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     archived: list[Path] = []
     cache_db: Path | None = plan.cache_db
+    args.c3_record = None
+    args.c2_operating_record = None
     try:
-        with tempfile.TemporaryDirectory(prefix="vault_harness_") as workdir:
-            refuse_live_groq(args, Path(workdir))
+        with work_directory(out) as workdir:
+            refuse_live_groq(args, workdir)
+            check_c3_flags(args, workdir)
             args.refusal_validation_record = resolve_refusal_validation(getattr(args, "refusal_validation", None))
+            args.c3_record = resolve_c3_store(args)
+            args.c2_operating_record = resolve_c2_operating(args)
             the_loader = loader if loader is not None else _loader(args, root)
-            the_opener = opener if opener is not None else _opener(args, Path(workdir), the_loader, plan)
+            # E3 attributes Round 0 objectives to S2 families on the full datasets, never on a dev slice (Step 7A.4b, F-1)
+            args.attribution_loader = loader if loader is not None else make_loader(root)
+            the_opener = opener if opener is not None else _opener(args, workdir, the_loader, plan)
             if isinstance(the_opener, DefaultOpener):  # an injected opener states its own cache: the report records the truth
                 cache_db = the_opener.cache_db if the_opener.experiment not in UNCACHED_EXPERIMENTS else None
             try:
-                experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root, Path(workdir)))
+                experiment, mode, config, results, names = asyncio.run(_run(args, the_opener, the_loader, root, workdir))
             finally:
                 # every gateway sink is closed by now; copy the logs out before the temporary directory is removed
                 if plan.log_dir is not None:
                     run_dir = plan.log_dir / f"{args.experiment}{'_devslice' if args.dev_slice else ''}_seed{args.seed}_{stamp}"
                     archived = archive_server_logs(getattr(the_opener, "log_paths", ()), run_dir)
+            exported = results.get("c3_store_export") if isinstance(results, dict) else None
+            exported_path = Path(args.export_c3_store).as_posix() if exported and exported.get("exported") else None
+            meta = run_metadata(
+                experiment=experiment, seed=args.seed, mode=mode, config=config, dev_slice=args.dev_slice,
+                manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {EVAL_OBJECTIVES.name: root / EVAL_OBJECTIVES} if args.experiment == "e1" else {})},
+                extra={
+                    "cache_enabled": cache_db is not None,
+                    "cache_db_path": cache_db.as_posix() if cache_db is not None else None,
+                    "archived_log_paths": [p.as_posix() for p in archived],
+                    **({"exported_c3_store_path": exported_path} if args.experiment == "e3" else {}),
+                },
+            )
+            # audit L-3: the report is on disk (flushed and fsynced) before the work directory is removed
+            path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
     except (HarnessUsageError, MeasuredRunRefused, DatasetError) as exc:
         out(f"refused: {exc}")
         return 2
     except ValueError as exc:  # settings validation (for example a missing HMAC_SECRET) and dataset errors
         out(f"cannot start: {exc}")
         return 2
-    meta = run_metadata(
-        experiment=experiment, seed=args.seed, mode=mode, config=config, dev_slice=args.dev_slice,
-        manifests={**_manifest_paths(names, root), **(_objective_paths(root) if args.experiment in ("e2", "e3") else {EVAL_OBJECTIVES.name: root / EVAL_OBJECTIVES} if args.experiment == "e1" else {})},
-        extra={
-            "cache_enabled": cache_db is not None,
-            "cache_db_path": cache_db.as_posix() if cache_db is not None else None,
-            "archived_log_paths": [p.as_posix() for p in archived],
-        },
-    )
-    path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
     out(f"wrote {path}")
     return 0
 

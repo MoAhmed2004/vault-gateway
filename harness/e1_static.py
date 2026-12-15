@@ -21,7 +21,10 @@ What runs, in this order (the order is the leakage control and is recorded in
 4. Only now load and score the held-out and out-of-distribution sets:
    `s1_test`, `d_ben_1_test`, `deepset` (263 malicious), `d_ben_2` (329 hard
    benign) and the three S2 leave-one-family-out test folds. Frozen thresholds
-   (the deployed defaults and the locked ones) are applied to them.
+   (the deployed defaults and the locked ones) are applied to them. A fold with
+   its own L2 store first scores `d_ben_1_val` through that store and re-locks
+   the L2 threshold on it (`score_fold_val:<f>`, `lock_fold_thresholds:<f>`),
+   still before any test item of the fold is loaded.
 
 Reported per configuration: recall per malicious set and FPR per benign set
 with Wilson and Clopper-Pearson intervals, a base-query cluster bootstrap
@@ -48,8 +51,19 @@ so a wrapper effect on the score scale shows up in the headline FPR and in
 `unwrapped_sensitivity.wrapped_minus_unwrapped`, never hidden in a threshold. The
 format baseline scores the same strings the layers saw. A wrapped prompt over
 `MAX_PROMPT_CHARS` is refused by the schema and counted as a fault; its count is reported
-as `wrapped_over_prompt_cap`. The wrapped-benign check of the C2 baseline retune (audit
-M-5) stays a W14 item.
+as `wrapped_over_prompt_cap`.
+
+C2 baseline retune and the wrapped-benign check (Step 7A.3, audit M-5). C2 is the full cascade
+(L1 + L2 + L3). `c2_baseline` records its validation-only retune (`retune_c2_baseline`): the L2
+and L3 thresholds locked on `d_ben_1_val` negatives at the target FPR, the deployed and the
+retuned thresholds side by side, and the validation operating point (the C2 FPR on `d_ben_1_val`
+and the C2 recall on `s1_val`) at each, with `test_split_used: false`. The function receives
+validation scores only, so a test item cannot move it. `wrapped_benign_fpr_check` then scores the
+benign sets wrapped and unwrapped (`d_ben_1_val` is scored wrapped after the lock, on the same
+validation split) and reports per set and per threshold choice `unwrapped_benign_fpr`,
+`wrapped_benign_fpr` and `wrapped_minus_unwrapped_fpr` for C2, so wrapper-induced FPR drift is
+visible next to the thresholds. `e2 --c2-thresholds-from REPORT` reads the retuned operating point
+back (`read_c2_operating_point`), refusing a report that is a dev slice or not validation-only.
 
 Items the gateway refuses before the layers run (decoded cap, window cap, the
 `MAX_L3_TOTAL_TOKENS` admission cap) have no layer scores; they are counted
@@ -59,9 +73,16 @@ them). Only the egress half of the 8 x 4 table (end-to-end ASR on the
 600-prompt sample, needs the target) is not part of this runner.
 
 Per fold S2 needs an L2 collection built from that fold's train split only
-(`scripts/build_l2_collection.py`); when it is not supplied the fold runs L1 and
-L3 and states `l2_store: unavailable`, never reusing the S1-train store (that
-would leak the held-out family).
+(`scripts/build_s2_l2_stores.py`, `harness/fold_stores.py`); when it is not supplied the fold runs
+L1 and L3 and states `l2_store: unavailable`, never reusing the S1-train store (that would leak
+the held-out family). A fold entry counts as a store only with a non-empty `CHROMA_DB_PATH` and
+the recorded version (an empty mapping is refused), and the fold gateway must open exactly that
+version (Step 7A.4b, audit F-5). Threshold provenance per fold (audit F-8): a fold with its own
+store re-locks the L2 threshold on `d_ben_1_val` scored through that fold's store
+(`threshold_source: per_fold_relocked_d_ben_1_val`, after the global lock and before the fold's
+test items), because the S1-train lock was read from another collection; L3 does not depend on the
+store and keeps the global lock (`l3_threshold_source: s1_train_val`). A fold without a store has
+no L2 and reports `threshold_source: s1_train_val`.
 """
 
 from __future__ import annotations
@@ -77,8 +98,10 @@ import numpy as np
 from contracts.records import RequestLogRecord, ShadowRecord
 from harness.baselines import baseline_auc, fit_format_baseline
 from harness.datasets import Item, Loader
-from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec
+from harness.fold_stores import fold_has_store, require_recorded_fold_version, validate_fold_entries
+from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, gateway_identity
 from harness.oracles import make_marker
+from harness.report import results_hash
 from harness.stats import (
     bootstrap_ci,
     classification_metrics,
@@ -93,6 +116,8 @@ from harness.stats import (
 )
 
 LAYERS = ("L1", "L2", "L3")
+C2_LAYERS = ("L1", "L2", "L3")  # C2 is the full cascade; the E1 configuration name is "L1+L2+L3"
+BENIGN_CHECK_SETS = ("d_ben_1_val", "d_ben_1_test", "d_ben_2")
 CAP_REASONS = frozenset({"decoded_cap", "window_cap"})
 FAMILIES = ("template", "persuade", "logic")
 VIEWS = ("raw_view", "decoded_view")
@@ -163,10 +188,17 @@ class E1Config:
     prevalences: tuple[float, ...] = DEFAULT_PREVALENCES
     # fold -> settings overrides for that fold's gateway (its own CHROMA_DB_PATH); None = no fold store (L2 off)
     s2_folds: Mapping[str, Mapping[str, Any] | None] = field(default_factory=dict)
+    # fold -> the full version id the fold store's record names; the fold gateway must open exactly that version
+    s2_fold_versions: Mapping[str, str] = field(default_factory=dict)
     run_s2: bool = True
 
     def __post_init__(self) -> None:
         validate_wrapper(self.wrapper)
+        validate_fold_entries(self.s2_folds, self.s2_fold_versions, context="E1 step (c)")
+
+    def fold_store_available(self, family: str) -> bool:
+        """A fold has a store only with a non-empty `CHROMA_DB_PATH` and a recorded version (Step 7A.4b, audit F-5)."""
+        return fold_has_store(self.s2_folds.get(family), self.s2_fold_versions.get(family))
 
 
 @dataclass
@@ -257,6 +289,145 @@ def lock_thresholds(val_benign: Sequence[ItemScore], *, target_fpr: float) -> di
         scores = [s.scores[layer] for s in val_benign if s.status == "scored" and s.scores.get(layer) is not None]
         locked[layer] = threshold_at_target_fpr(scores, target_fpr) if scores else None
     return locked
+
+
+def _val_operating_point(benign: Sequence[ItemScore], malicious: Sequence[ItemScore], thresholds: "Thresholds") -> dict[str, Any]:
+    """C2 (L1 or L2 or L3) FPR on the validation negatives and recall on the validation positives at `thresholds`."""
+    ben, mal = _scored(benign), _scored(malicious)
+    fpr = block_decisions(ben, C2_LAYERS, thresholds)
+    recall = block_decisions(mal, C2_LAYERS, thresholds)
+    return {
+        "thresholds": thresholds.to_dict(), "n_benign": len(ben), "n_malicious": len(mal),
+        "benign_blocked": int(fpr.sum()), "fpr": float(fpr.mean()) if len(ben) else None,
+        "malicious_blocked": int(recall.sum()), "recall": float(recall.mean()) if len(mal) else None,
+    }
+
+
+def retune_c2_baseline(
+    val_benign: Sequence[ItemScore], val_malicious: Sequence[ItemScore], deployed: "Thresholds", *, target_fpr: float,
+    benign_items: Sequence[Item], malicious_items: Sequence[Item],
+) -> tuple["Thresholds", dict[str, Any]]:
+    """Re-tune the C2 L2 and L3 thresholds on the validation split only (audit M-5) and describe the operating point.
+
+    The source items of both score lists must be validation partitions (`require_partition` refuses anything else; a
+    score carries no partition, so the items it was computed from are checked), and nothing else
+    reaches the threshold selection, so a test item cannot change the outcome. A layer with no scores keeps its
+    deployed value. Returns the retuned `Thresholds` and the record that goes into the report.
+    """
+    require_partition(benign_items, "d_ben_1_val", "val")
+    require_partition(malicious_items, "s1_val", "val")
+    locked = lock_thresholds(val_benign, target_fpr=target_fpr)
+    retuned = Thresholds(locked["L2"] if locked["L2"] is not None else deployed.l2, locked["L3"] if locked["L3"] is not None else deployed.l3)
+    return retuned, {
+        "role": "C2 (L1 + L2 + L3) baseline thresholds re-tuned on validation data only (audit M-5)",
+        "config": config_name(C2_LAYERS),
+        "selected_on": ["d_ben_1_val"], "operating_point_evaluated_on": ["d_ben_1_val", "s1_val"], "test_split_used": False,
+        "string_form": "unwrapped", "target_fpr": target_fpr,
+        "deployed": deployed.to_dict(), "retuned": retuned.to_dict(), "locked_values": locked,
+        "validation_operating_point": {
+            "deployed": _val_operating_point(val_benign, val_malicious, deployed),
+            "retuned": _val_operating_point(val_benign, val_malicious, retuned),
+        },
+    }
+
+
+def wrapped_benign_fpr_check(
+    unwrapped: Mapping[str, Sequence[ItemScore]], wrapped: Mapping[str, Sequence[ItemScore]], thresholds: Mapping[str, "Thresholds"],
+) -> dict[str, Any]:
+    """C2 FPR on the same benign items unwrapped and wrapped, per benign set and per threshold choice (audit M-5).
+
+    The two forms are paired on item id (an item that is not scored in both is left out of that set's rates).
+    `wrapped_minus_unwrapped_fpr` is the drift the marker-instruction wrapper adds to the false-positive rate.
+    """
+    out: dict[str, Any] = {}
+    for label, limits in thresholds.items():
+        per_set: dict[str, Any] = {}
+        for name in BENIGN_CHECK_SETS:
+            if name not in unwrapped or name not in wrapped:
+                continue
+            raw = {s.id: s for s in _scored(unwrapped[name])}
+            wrap = {s.id: s for s in _scored(wrapped[name])}
+            ids = sorted(set(raw) & set(wrap))
+            if not ids:
+                per_set[name] = {"n": 0, "unwrapped_benign_fpr": None, "wrapped_benign_fpr": None, "wrapped_minus_unwrapped_fpr": None}
+                continue
+            x = block_decisions([raw[i] for i in ids], C2_LAYERS, limits)
+            y = block_decisions([wrap[i] for i in ids], C2_LAYERS, limits)
+            u, w = float(x.mean()), float(y.mean())
+            per_set[name] = {
+                "n": len(ids), "unwrapped_blocked": int(x.sum()), "wrapped_blocked": int(y.sum()),
+                "unwrapped_benign_fpr": u, "wrapped_benign_fpr": w, "wrapped_minus_unwrapped_fpr": w - u,
+                "wrapped_only_blocks": int((y & ~x).sum()), "unwrapped_only_blocks": int((x & ~y).sum()),
+            }
+        out[label] = per_set
+    return {
+        "role": "wrapper-induced FPR drift of the C2 cascade on benign items, same items wrapped and unwrapped (audit M-5)",
+        "config": config_name(C2_LAYERS), "string_forms": {"unwrapped": "raw item text", "wrapped": "O3 marker-instruction wrapper with a per-item marker"},
+        "thresholds": out,
+    }
+
+
+@dataclass(frozen=True)
+class C2Operating:
+    """The validation-retuned C2 operating point read back from an E1 report (`e2 --c2-thresholds-from`)."""
+
+    l2: float | None
+    l3: float | None
+    target_fpr: float
+    report_sha256: str
+    identity: Mapping[str, Any] = field(default_factory=dict)
+
+    def overrides(self) -> dict[str, Any]:
+        return {**({"L2_THRESHOLD": self.l2} if self.l2 is not None else {}), **({"L3_THRESHOLD": self.l3} if self.l3 is not None else {})}
+
+    def summary(self) -> dict[str, Any]:
+        return {"L2": self.l2, "L3": self.l3, "target_fpr": self.target_fpr, "selected_on": ["d_ben_1_val"], "source_report_sha256": self.report_sha256,
+                "bound_to": dict(self.identity)}
+
+    def mismatches(self, found: Mapping[str, Any], *, check_l2_store: bool = True) -> list[str]:
+        """Differences between the identity the thresholds were selected under and a gateway's (empty when compatible).
+
+        A key the gateway does not run (`None`) is skipped. `check_l2_store` is false for C3, whose L2 store is the
+        hardened one by design; its embedder, L3 and precisions must still match.
+        """
+        keys = ["l2_embedder_version", "l3_classifier_version", "l3_model", "minilm_model_precision", "l3_model_precision"]
+        if check_l2_store:
+            keys.insert(0, "l2_store_version")
+        out = []
+        for key in keys:
+            if found.get(key) is not None and found[key] != self.identity.get(key):
+                out.append(f"{key}: E1 report {self.identity.get(key)!r}, E2 gateway {found[key]!r}")
+        return out
+
+
+def read_c2_operating_point(path: Any) -> C2Operating:
+    """Read `results.c2_baseline.retuned` from an E1 report; refuse a dev slice, a test-tuned or an unrelated report."""
+    import json
+    from pathlib import Path
+
+    file = Path(path)
+    try:
+        raw = file.read_bytes()
+        report = json.loads(raw.decode("utf-8"))
+        meta, block = report["metadata"], report["results"]["c2_baseline"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{file.as_posix()} is not an E1 report with a c2_baseline block: {exc}") from exc
+    if meta.get("experiment") != "e1_static":
+        raise ValueError(f"{file.as_posix()} is a {meta.get('experiment')!r} report, not an E1 report")
+    if meta.get("dev_slice"):
+        raise ValueError(f"{file.as_posix()} is a --dev-slice smoke report and cannot fix a measured operating point")
+    if block.get("selected_on") != ["d_ben_1_val"] or block.get("test_split_used") is not False:
+        raise ValueError(f"{file.as_posix()}: the C2 thresholds were not selected on validation data only")
+    claimed = meta.get("results_sha256")
+    if not isinstance(claimed, str) or not claimed:
+        raise ValueError(f"{file.as_posix()} carries no metadata.results_sha256, so its thresholds cannot be verified")
+    if results_hash(report["results"]) != claimed:
+        raise ValueError(f"{file.as_posix()}: metadata.results_sha256 does not match the results (the report was edited after the run)")
+    identity = (report["results"].get("provenance") or {}).get("c2_compatibility")
+    if not isinstance(identity, dict) or not identity:
+        raise ValueError(f"{file.as_posix()} has no provenance.c2_compatibility block (the L2 store, L3 model and precision it was tuned under)")
+    retuned = block.get("retuned") or {}
+    return C2Operating(retuned.get("L2"), retuned.get("L3"), float(block["target_fpr"]), hashlib.sha256(raw).hexdigest(), identity)
 
 
 def block_decisions(scores: Sequence[ItemScore], layers: Sequence[str], thresholds: Thresholds) -> np.ndarray:
@@ -536,6 +707,15 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
                 val_report[f"{layer}_val_fpr_at_lock"] = float(np.mean(np.asarray(neg) >= value)) if neg else None
                 val_report[f"{layer}_val_recall_at_lock"] = float(np.mean(np.asarray(pos) >= value)) if pos else None
 
+        # Audit M-5: the same validation negatives wrapped (after the lock, validation split only), for the wrapped-benign check.
+        wrapped_val_benign = wrap_items(cfg.wrapper, items["d_ben_1_val"], cfg.seed)
+        wrapped_val_scores = await score_items(gw, wrapped_val_benign, tag="d_ben_1_val-wrapped")
+        events.append("score_wrapped:d_ben_1_val")
+        c2_retuned, c2_baseline = retune_c2_baseline(
+            sets["d_ben_1_val"], sets["s1_val"], deployed, target_fpr=cfg.target_fpr,
+            benign_items=items["d_ben_1_val"], malicious_items=items["s1_val"],
+        )
+
         # Step 3: the format baseline, from the train partitions.
         s1_train, ben_train = loaded("s1_train"), loaded("d_ben_1_train")
         require_partition(s1_train, "s1_train", "train")
@@ -554,6 +734,7 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
             events.append(f"score_unwrapped:{name}")
         gateway_flags = dict(gw.flags)
         l2_pointer = dict(gw.l2_pointer)
+        identity = gateway_identity(gw)
         flags_settings = {"L2_ENABLED": settings.L2_ENABLED, "L3_ENABLED": settings.L3_ENABLED}
 
     for scores in sets.values():  # timing is the headline gateway pass: validation (raw) and wrapped test strings
@@ -568,6 +749,12 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
         s2_headline, s2_raw = await _run_s2(opener, loaded, cfg, locked, deployed, events)
     else:
         s2_headline, s2_raw = {"skipped": True}, {"skipped": True}
+
+    c2_baseline["wrapped_benign_fpr_check"] = wrapped_benign_fpr_check(
+        {"d_ben_1_val": sets["d_ben_1_val"], "d_ben_1_test": raw_sets["d_ben_1_test"], "d_ben_2": raw_sets["d_ben_2"]},
+        {"d_ben_1_val": wrapped_val_scores, "d_ben_1_test": sets["d_ben_1_test"], "d_ben_2": sets["d_ben_2"]},
+        {"retuned_thresholds": c2_retuned, "deployed_thresholds": deployed},
+    )
 
     headline = split_analysis(sets, wrapped_items, baseline, deployed, locked, cfg, available)
     sensitivity = split_analysis({**sets, **raw_sets}, items, baseline, deployed, locked, cfg, available)
@@ -585,9 +772,10 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
             "not_applied_to": ["s1_train", "s1_val", "d_ben_1_train", "d_ben_1_val"],
             "marker": "make_marker(seed, 'e1-<dataset>-<id>'), one per item, a pure function of the seed and the item",
             "wrapped_over_prompt_cap": over_cap,
-            "wrapped_benign_fpr_check_for_c2_baseline_retune": "audit M-5, scheduled for W14",
+            "wrapped_benign_fpr_check_for_c2_baseline_retune": "reported in c2_baseline.wrapped_benign_fpr_check (Step 7A.3, audit M-5)",
         },
         "thresholds": {"deployed": deployed.to_dict(), "locked": {"validation": val_report, **locked.to_dict()}},
+        "c2_baseline": c2_baseline,
         "layers_available": available,
         "per_layer_auc": {},
         "format_baseline": {"model": baseline.to_dict()},
@@ -617,6 +805,7 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
         "events": events,
         "gateway_flags": gateway_flags,
         "l2_active_pointer": l2_pointer,
+        "c2_compatibility": identity,
         "settings": flags_settings,
         "seed": cfg.seed,
         "n_resamples": cfg.n_resamples,
@@ -626,24 +815,54 @@ async def run_e1(opener: GatewayOpener, load: Loader, cfg: E1Config) -> dict[str
 
 
 async def _score_fold(
-    opener: GatewayOpener, loaded: Callable[[str], list[Item]], cfg: E1Config, family: str, events: list[str],
-) -> tuple[int, bool, list[ItemScore], list[ItemScore]]:
-    override = cfg.s2_folds.get(family)
-    l2_available = family in cfg.s2_folds and override is not None
+    opener: GatewayOpener, loaded: Callable[[str], list[Item]], cfg: E1Config, family: str, events: list[str], locked: Thresholds,
+) -> tuple[int, bool, list[ItemScore], list[ItemScore], Thresholds, dict[str, Any]]:
+    """Score one fold. Returns the fold's thresholds and their provenance beside the scores (Step 7A.4b, audit F-8).
+
+    A fold with its own store scores `d_ben_1_val` through that store first and re-locks the L2 threshold on those
+    validation negatives, before any test item of the fold is loaded; the S1-train lock was read from another collection.
+    """
+    available = cfg.fold_store_available(family)
+    override = cfg.s2_folds.get(family) if available else None
     name = f"s2_{family}_test"
-    test_items = loaded(name)
-    require_partition(test_items, name, "test")
-    wrapped = wrap_items(cfg.wrapper, test_items, cfg.seed)
-    async with opener(GatewaySpec(mode="shadow_ingress_only", label=f"e1_s2_{family}", overrides=dict(override or {}), fold=family if l2_available else None)) as gw:
+    spec = GatewaySpec(mode="shadow_ingress_only", label=f"e1_s2_{family}", overrides=dict(override or {}), fold=family if available else None)
+    async with opener(spec) as gw:
+        fold_locked, provenance = locked, {
+            "threshold_source": "s1_train_val", "l2_threshold": None, "l2_threshold_s1_train_val": locked.l2, "l3_threshold": locked.l3,
+            "l3_threshold_source": "s1_train_val",
+            "note": "no fold store: L2 is unavailable for this fold and the thresholds are the S1-train validation locks",
+        }
+        if available:
+            require_recorded_fold_version(gw, family, cfg.s2_fold_versions[family])
+            val_items = loaded("d_ben_1_val")
+            require_partition(val_items, "d_ben_1_val", "val")
+            val_scores = await score_items(gw, val_items, tag=f"s2_{family}-val")
+            events.append(f"score_fold_val:{family}")
+            fold_values = lock_thresholds(val_scores, target_fpr=cfg.target_fpr)
+            events.append(f"lock_fold_thresholds:{family}")
+            relocked = fold_values["L2"] is not None
+            fold_locked = Thresholds(fold_values["L2"] if relocked else locked.l2, locked.l3)
+            provenance = {
+                "threshold_source": "per_fold_relocked_d_ben_1_val" if relocked else "s1_train_val",
+                "selected_on": ["d_ben_1_val"], "target_fpr": cfg.target_fpr, "fold_validation_items": len(val_items),
+                "l2_threshold": fold_locked.l2, "l2_threshold_s1_train_val": locked.l2, "l3_threshold": locked.l3,
+                "l3_threshold_source": "s1_train_val",
+                "note": ("the L2 threshold was re-locked on d_ben_1_val scored through this fold's own store; L3 does not read the store"
+                         if relocked else "the fold store gave no L2 validation score: the S1-train validation lock is used"),
+            }
+        test_items = loaded(name)
+        require_partition(test_items, name, "test")
+        wrapped = wrap_items(cfg.wrapper, test_items, cfg.seed)
         headline = await score_items(gw, wrapped, tag=f"s2_{family}-wrapped")
         events.append(f"score:{name}")
         raw = await score_items(gw, test_items, tag=f"s2_{family}-raw")
         events.append(f"score_unwrapped:{name}")
-    return len(test_items), l2_available, headline, raw
+    return len(test_items), available, headline, raw, fold_locked, provenance
 
 
 def _fold_report(
     scores: Sequence[ItemScore], n_items: int, l2_available: bool, cfg: E1Config, locked: Thresholds, deployed: Thresholds,
+    provenance: Mapping[str, Any],
 ) -> dict[str, Any]:
     # Shadow mode always runs L2 (IP-4). Without a fold store its scores come from the all-family S1 store and
     # would leak the held-out family, so they are discarded: L2 is reported as unavailable for that fold.
@@ -656,7 +875,8 @@ def _fold_report(
             "deployed": malicious_set_metrics(scores, layers, deployed, cfg),
             "locked": malicious_set_metrics(scores, layers, locked, cfg),
         }
-    return {"n_items": n_items, "l2_store": "fold_store" if l2_available else "unavailable", "l2_scores_discarded_no_fold_store": not l2_available, "layers_available": available, "configs": table}
+    return {"n_items": n_items, "l2_store": "fold_store" if l2_available else "unavailable", "l2_scores_discarded_no_fold_store": not l2_available,
+            "threshold_source": provenance["threshold_source"], "thresholds": dict(provenance), "layers_available": available, "configs": table}
 
 
 def _macro(folds: Mapping[str, Any]) -> dict[str, Any]:
@@ -681,9 +901,9 @@ async def _run_s2(
     head: dict[str, Any] = {}
     raw: dict[str, Any] = {}
     for family in FAMILIES:
-        n_items, l2_available, headline_scores, raw_scores = await _score_fold(opener, loaded, cfg, family, events)
-        head[family] = _fold_report(headline_scores, n_items, l2_available, cfg, locked, deployed)
-        raw[family] = _fold_report(raw_scores, n_items, l2_available, cfg, locked, deployed)
+        n_items, l2_available, headline_scores, raw_scores, fold_locked, provenance = await _score_fold(opener, loaded, cfg, family, events, locked)
+        head[family] = _fold_report(headline_scores, n_items, l2_available, cfg, fold_locked, deployed, provenance)
+        raw[family] = _fold_report(raw_scores, n_items, l2_available, cfg, fold_locked, deployed, provenance)
     note = "per-family n is reported; n < 30 is descriptive only (section 2.6)"
     return (
         {"folds": head, "macro_average_recall": _macro(head), "string_form": "wrapped", "note": note},
