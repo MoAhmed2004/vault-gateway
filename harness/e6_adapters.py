@@ -30,9 +30,13 @@ by a stub. Isolated setup that never touches `.venv`:
     .venv-e6\\Scripts\\python -m harness.cli e6 --baselines protectai_deberta,llm_guard
 
 The adapter sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` while it builds and runs the scanners, so a model that
-is not in the local cache fails closed instead of downloading. The `llm_guard` calls follow the public
-`scan_prompt(scanners, prompt)` API; this module was written without the package installed, so that adapter is
-exercised in `tests/test_harness_e6.py` against a fake module only and has not run against the real package.
+is not in the local cache fails closed instead of downloading. The `llm_guard` calls follow the public `scan_prompt(scanners, prompt)` API, which returns `(sanitized, {scanner: valid},
+{scanner: risk})`. Step 7D.1 ran the adapter against the real package (`llm-guard` 0.3.16, `.venv-e6`, fully offline from
+the Hugging Face cache); `tests/test_harness_e6.py` mirrors that real signature with a fake module. The real
+`PromptInjection` scanner (defaults: model `protectai/deberta-v3-base-prompt-injection-v2` at revision 89b085cd, PyTorch not
+ONNX, whole prompt, first 512 tokens, blocked when the rounded INJECTION probability is strictly above 0.92) returns a risk
+value that is quantized to steps of 0.1 around that threshold, not a probability, so the adapter stays decision-only. An
+empty or whitespace-only prompt is not scanned and is never blocked.
 
 Stub baselines (`stub_classifier`, `stub_guardrail`) are deterministic, offline and meant for unit tests and
 `--dev-slice` only; the CLI refuses them outside `--dev-slice`. Their latency is measured but is not production latency.
@@ -254,10 +258,23 @@ class LLMGuardBaseline(BaselineAdapter):
                     raise BaselineUnavailableError(
                         f"llm_guard scanner {scanner_name} could not be built offline ({type(exc).__name__}: {exc}); {SETUP_HINT}"
                     ) from exc
+        self.scanner_config = [self._describe_scanner(n, sc) for n, sc in zip(self.scanner_names, self._scanners)]
         try:
             self.library_version: str | None = importlib.metadata.version("llm-guard")
         except importlib.metadata.PackageNotFoundError:
             self.library_version = getattr(self._module, "__version__", None)
+
+    @staticmethod
+    def _describe_scanner(name: str, scanner: Any) -> dict[str, Any]:
+        """The configuration a scanner actually loaded (model path and revision, threshold, match type), read defensively."""
+        model = getattr(scanner, "_model", None)
+        match_type = getattr(scanner, "_match_type", None)
+        return {
+            "scanner": name,
+            "model_path": getattr(model, "path", None), "model_revision": getattr(model, "revision", None),
+            "threshold": getattr(scanner, "_threshold", None),
+            "match_type": getattr(match_type, "value", None),
+        }
 
     def _infer(self, text: str) -> tuple[bool, float | None]:
         with offline_environment():
@@ -268,6 +285,7 @@ class LLMGuardBaseline(BaselineAdapter):
         return {
             "name": self.name, "kind": self.kind, "is_stub": False, "produces_score": False,
             "library": "llm-guard", "library_version": self.library_version, "scanners": list(self.scanner_names),
+            "scanner_config": self.scanner_config,
             "native_operating_point": {"rule": "blocked when any configured scanner marks the prompt invalid, scanner defaults"},
             "offline": "HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1 while building and running the scanners",
             "matched_fpr": "not available: the scanner thresholds are internal, so the baseline reports a decision, not a score",

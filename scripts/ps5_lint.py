@@ -80,6 +80,7 @@ SKIP_DIRS = frozenset(
     {
         ".git",
         ".venv",
+        ".venv-e6",
         "venv",
         "results",
         "__pycache__",

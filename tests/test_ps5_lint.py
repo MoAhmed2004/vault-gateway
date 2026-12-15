@@ -53,7 +53,7 @@ def test_main_exit_0_on_clean_tree(tmp_path):
 
 
 def test_skipped_directories_and_binaries_ignored(tmp_path):
-    for skipped in (".venv", ".git", "results"):
+    for skipped in (".venv", ".venv-e6", ".git", "results"):
         d = tmp_path / skipped
         d.mkdir()
         (d / "file.txt").write_text(EM_DASH, encoding="utf-8")

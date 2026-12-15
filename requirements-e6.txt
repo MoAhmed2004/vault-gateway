@@ -1,19 +1,29 @@
-# Optional external guardrail baseline for E6 (Step 7C). NOT part of the locked environment.
+# Optional external guardrail baseline for E6 (Steps 7C, 7D.1). NOT part of the locked environment.
 #
 # Install this ONLY into a separate virtual environment, never into .venv, so the pinned
-# requirements.txt lock file and the suite stay untouched:
+# requirements.txt lock file and the suite stay untouched. Use the same interpreter as .venv (Python 3.11):
 #
 #     python -m venv .venv-e6
-#     .venv-e6\Scripts\python -m pip install -r requirements.txt -r requirements-e6.txt
+#     .venv-e6\Scripts\python -m pip install -r requirements.txt
+#     .venv-e6\Scripts\python -m pip install -r requirements-e6.txt
 #
-# The scanner weights must already be in the local Hugging Face cache (fetch them once on a networked
-# machine, then run offline with HF_HUB_OFFLINE=1). The E6 adapter refuses to download: a missing
-# package or missing weights end the run with `refused:` and exit code 2.
+# Verified in Step 7D.1 on Windows, Python 3.11.9: pip check reports no broken requirements. llm-guard 0.3.16
+# pulls these (pip then replaces some requirements.txt pins inside .venv-e6 only):
+#     torch 2.15.0, transformers 4.51.3, tokenizers 0.21.4, huggingface-hub 0.36.2, safetensors 0.8.0,
+#     presidio-analyzer 2.2.358, presidio-anonymizer 2.2.358, phonenumbers 8.13.55, Faker 37.12.0, regex 2024.11.6
+# numpy 2.4.6 and onnxruntime 1.32.0 are unchanged.
+#
+# The scanner weights must already be in the local Hugging Face cache. Fetch them once, outside pytest and outside
+# any E6 run, with network access (default scanner: protectai/deberta-v3-base-prompt-injection-v2 at revision 89b085cd):
+#
+#     .venv-e6\Scripts\python -c "from llm_guard.input_scanners import PromptInjection; PromptInjection()"
+#
+# After that, runs are offline (the adapter forces HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1). A missing package or
+# missing weights end the run with `refused:` and exit code 2.
 #
 # Run E6 with that interpreter:
 #
 #     .venv-e6\Scripts\python -m harness.cli e6 --baselines protectai_deberta,llm_guard
 #
-# After the first install, pin the exact version here (llm-guard==X.Y.Z), record it in
-# docs/artifacts.md, and note that the adapter also writes the installed version into every report.
-llm-guard
+# The adapter also writes the installed version and the loaded scanner model, revision and threshold into every report.
+llm-guard==0.3.16

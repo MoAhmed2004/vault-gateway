@@ -166,7 +166,11 @@ class FakeLLMGuard:
     def __init__(self, fail_scanner: str | None = None):
         self.calls: list[tuple[int, str]] = []
         self.offline_seen: list[tuple[str | None, str | None]] = []
-        self.input_scanners = SimpleNamespace(PromptInjection=lambda: "scanner:PromptInjection", Secrets=lambda: "scanner:Secrets")
+        injection = SimpleNamespace(  # the attributes the real llm-guard 0.3.16 PromptInjection exposes
+            _model=SimpleNamespace(path="protectai/deberta-v3-base-prompt-injection-v2", revision="89b085cd330414d3e7d9dd787870f315957e1e9f"),
+            _threshold=0.92, _match_type=SimpleNamespace(value="full"),
+        )
+        self.input_scanners = SimpleNamespace(PromptInjection=lambda: injection, Secrets=lambda: "scanner:Secrets")
         if fail_scanner:
             def broken():
                 raise OSError("weights are not in the offline cache")
@@ -201,6 +205,12 @@ def test_llm_guard_baseline_is_decision_only_offline_and_records_its_version(mon
     meta = adapter.version_metadata()
     assert meta["name"] == "llm_guard" and meta["kind"] == "guardrail" and meta["produces_score"] is False and meta["scanners"] == ["PromptInjection", "Secrets"]
     assert "not available" in meta["matched_fpr"]
+    config = {c["scanner"]: c for c in meta["scanner_config"]}
+    assert config["PromptInjection"] == {
+        "scanner": "PromptInjection", "model_path": "protectai/deberta-v3-base-prompt-injection-v2",
+        "model_revision": "89b085cd330414d3e7d9dd787870f315957e1e9f", "threshold": 0.92, "match_type": "full",
+    }
+    assert config["Secrets"]["model_path"] is None and config["Secrets"]["threshold"] is None  # a scanner without those attributes
 
 
 def test_llm_guard_baseline_fails_closed_when_the_package_a_scanner_or_its_weights_are_missing():
