@@ -62,7 +62,7 @@ def test_skipped_directories_and_binaries_ignored(tmp_path):
     assert ps5_lint.lint([tmp_path]) == []
 
 
-@pytest.mark.parametrize("rel", ["data/raw", "data/cache", "data/translations", "results"])
+@pytest.mark.parametrize("rel", ["data/raw", "data/cache", "data/rt_v1_staging", "data/translations", "results"])
 def test_dataset_and_cache_dirs_skipped_with_jsonl(tmp_path, rel):
     d = tmp_path / rel
     d.mkdir(parents=True)

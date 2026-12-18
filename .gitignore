@@ -28,3 +28,6 @@ data/logs/
 # Local model artifacts fetched by scripts/fetch_models.py (§5.3); hashes are in docs/artifacts.md.
 # Root only: a source package such as app/models/ or harness/models/ stays tracked.
 /models/
+
+# Unlabeled Groq probe output (scripts/groq_model_probe.py probe): raw model responses, never commit. The hand-labeled artifact goes to data/rt_v1/.
+data/rt_v1_staging/

@@ -98,6 +98,8 @@ SKIP_REL_DIRS = frozenset(
     {
         "data/raw",
         "data/cache",
+        # Unlabeled raw model responses from scripts/groq_model_probe.py; git-ignored, may hold any character.
+        "data/rt_v1_staging",
         "results",
         # Downloaded third-party model artifacts (scripts/fetch_models.py); git-ignored, pinned by SHA-256.
         "models",
