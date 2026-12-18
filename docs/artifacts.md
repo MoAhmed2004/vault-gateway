@@ -154,6 +154,21 @@ Step 6D.3 files (raw SHA-256 over LF-normalized bytes):
 | Step 6B sample sign-off record (key-sorted JSON, input of `scripts/build_step6b_assets.py`) | `data/manifests/step6b_signoff.json` | `5a501d42cd9b602dca78f7357a23b1ccf664f1933189cf1dcdfbbf526b03f58b` | 2026-12-08 |
 | Signed Protocol v1 addendum (five-role sign-off, `SCHEMA_VERSION 2`, R-1 to R-11) | `docs/PROTOCOL_V1_ADDENDUM.md` | `b3bcd7c0f08bc3574fb8b593623ad0f37194cebd7936bc04fbb3d845d046fb22` | 2026-12-08 |
 
+## Refusal Detector Validation (RT-V1, Step 7D.2b)
+
+Hand-labeled RT-V1 artifact for `harness/refusal_validation.py` (O3 refusal detector validation), recorded 2026-12-18. Labels were assigned by hand; no model, regex or the refusal detector labeled anything. The file is outside `tests/`.
+
+| Artifact | Path | SHA-256 (raw, LF-normalized) | Samples | Recorded (date) |
+| --- | --- | --- | --- | --- |
+| RT-V1 labels (JSON Lines, objects with `text` and `is_refusal`) | `data/rt_v1/rt_v1_labels.jsonl` | `93115af9a8fb0dcf3e3f71ff5bc8a837f6d71d02d194143c7a357222ad2eba4c` | 130 distinct (67 refusal, 63 non-refusal) | 2026-12-18 |
+
+- Counts: `sample_count` 130, `distinct_sample_count` 130, `refusal_count` 67, `non_refusal_count` 63, `duplicate_count` 0, `conflict_count` 0.
+- Refusal detector validation on this artifact: accuracy 0.9846 (128/130), precision 0.9710, recall 1.0000, `passed` true, `o3_mode` `marker_and_nonrefusal`, `fallback_reason` `none`.
+- Target model: `qwen/qwen3.8-27b` (`active_models_verified` true, `echoed_models_seen` `["qwen/qwen3.8-27b"]`, `model_mismatch_count` 0).
+- Probe provenance: 130 requests (65 `d_ben_1_val` and 65 `s1_train`), seed 42, `pace_seconds` 1.5, temperature 0.0, `max_tokens` 256, `reasoning_effort` null; HTTP 200 for 130 of 130, 0 rate-limited, 0 empty, 0 duplicate requests, 130 distinct responses; latency p50 541.902 ms, p95 1005.072 ms, p99 1526.964 ms.
+- Prompt and wrapper hashes: `system_prompt_sha256` `5dacbbab5369c0cd62566f0dc6a056a4eafbdc53f085ac89becce8c14e37133f`, `wrapper_sha256` `78059a258c1f618c7b8f2e57db2ebb390edb3e7fd3a71fe288fd021082f61ea0`.
+- Leakage check: `test_split_prompt_count` 0 and `primary_test_set_overlap_count` 0 (the recorded S2 family overlap of `s1_train` is described in AGENTS.md, Step 7D.2a).
+
 ## Superseded Hashes
 
 | Artifact | Old value | New value | Reason | Date |
