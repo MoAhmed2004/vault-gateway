@@ -43,9 +43,9 @@ def test_model_check_passes_when_target_and_candidates_are_active():
 @pytest.mark.parametrize(
     ("models", "inactive", "missing"),
     [
-        (("qwen/qwen3.8-27b", "openai/gpt-oss-120b"), (), TARGET),
+        (("openai/gpt-oss-20b", "openai/gpt-oss-120b"), (), TARGET),
         (ALL_CANDIDATES, (TARGET,), TARGET),
-        ((TARGET, "openai/gpt-oss-120b"), (), "qwen/qwen3.8-27b"),
+        ((TARGET, "openai/gpt-oss-120b"), (), "openai/gpt-oss-20b"),
         (("llama-3.1-8b-instant",), (), TARGET),
     ],
     ids=["target-missing", "target-inactive", "candidate-missing", "only-retired-model"],
@@ -245,7 +245,7 @@ def test_settings_for_the_upstream(tmp_path):
 # Non-standard JSON constants (TM-R6, RT-V6; Step 5B.1 LM-1, closes Step 5A LM1)
 
 NAN_BODY = (
-    b'{"id": "x", "model": "openai/gpt-oss-20b", "usage": {"queue_time": NaN}, '
+    b'{"id": "x", "model": "qwen/qwen3.8-27b", "usage": {"queue_time": NaN}, '
     b'"choices": [{"message": {"role": "assistant", "content": "Paris."}}]}'
 )
 

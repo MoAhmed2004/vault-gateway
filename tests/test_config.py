@@ -39,7 +39,7 @@ def make(**kwargs) -> Settings:
 def test_defaults_match_spec():
     s = make()
     assert s.GROQ_API_KEY == ""
-    assert s.TARGET_MODEL == "openai/gpt-oss-20b"
+    assert s.TARGET_MODEL == "qwen/qwen3.8-27b"
     assert s.PROBE_CANDIDATES == ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
     assert s.PROBE_CANDIDATES == DEFAULT_PROBE_CANDIDATES
     assert s.ALLOW_MODEL_FAILOVER is False
@@ -347,7 +347,7 @@ def test_relative_log_path_and_dotenv_anchored_to_repo_root(monkeypatch, tmp_pat
 
     loaded = load_settings()
     assert loaded.STUB_DELAY_MS == 77
-    assert loaded.TARGET_MODEL == "openai/gpt-oss-20b"
+    assert loaded.TARGET_MODEL == "qwen/qwen3.8-27b"
     assert loaded.LOG_DB_PATH == REPO_ROOT / "data" / "logs" / "vault.db"
 
     explicit_env_loaded = load_settings(env_file=anchored_env)

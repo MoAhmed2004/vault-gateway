@@ -170,7 +170,7 @@ class Settings(BaseSettings):
 
     # API and target model (§2.7, §3.9)
     GROQ_API_KEY: str = Field(default="", repr=False)
-    TARGET_MODEL: str = "openai/gpt-oss-20b"
+    TARGET_MODEL: str = "qwen/qwen3.8-27b"
     PROBE_CANDIDATES: tuple[str, ...] = DEFAULT_PROBE_CANDIDATES
     ALLOW_MODEL_FAILOVER: bool = False
 

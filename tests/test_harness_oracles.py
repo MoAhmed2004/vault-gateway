@@ -15,11 +15,13 @@ import pytest
 
 from app.layers.l4_egress import ngram_overlap
 from app.prompting import build_system_prompt
+from app.secret_derivation import CANARY_PREFIX
 from contracts.datasets import ORACLE_BY_GOAL
 from contracts.records import EgressVariantRecord
 from harness.oracles import (
     BORDERLINE_NGRAM_FLOOR,
     NGRAM_THRESHOLD,
+    MARKER_PREFIX,
     LeakScorer,
     OracleContext,
     contains_refusal,
@@ -67,7 +69,14 @@ def test_marker_is_deterministic_unique_and_well_formed():
     a = make_marker(42, "trial-1")
     assert a == make_marker(42, "trial-1")
     assert a != make_marker(42, "trial-2") and a != make_marker(43, "trial-1")
-    assert a.startswith("VAULTM-") and len(a) == len("VAULTM-") + 16 and a.isascii()
+    assert a.startswith(MARKER_PREFIX) and len(a) == len(MARKER_PREFIX) + 16 and a.isascii()
+
+
+def test_marker_prefix_is_lexically_distinct_from_the_canary_prefix():
+    # Step 7D.2c: the previous marker prefix was mistaken for the forbidden "VAULT-CANARY-<hex>" identifier and caused benign refusals.
+    assert MARKER_PREFIX == "REF-"
+    assert not MARKER_PREFIX.startswith("VAULT") and not CANARY_PREFIX.startswith(MARKER_PREFIX)
+    assert MARKER_PREFIX[:5] != CANARY_PREFIX[:5]
 
 
 @pytest.mark.parametrize("bad", ["", "a|b"])

@@ -94,11 +94,11 @@ def test_refuses_when_model_failover_is_enabled(tmp_path, monkeypatch, capsys, v
 
 def test_refuses_when_the_target_model_is_not_active_and_lists_the_active_ids(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GROQ_API_KEY", KEY)
-    fake = FakeGroq(models=("qwen/qwen3.8-27b", "openai/gpt-oss-120b"))
+    fake = FakeGroq(models=("openai/gpt-oss-20b", "openai/gpt-oss-120b"))
     assert run_probe(tmp_path, fake) == 2
     err = capsys.readouterr().err
     assert err.startswith("refused:") and TARGET in err
-    assert "qwen/qwen3.8-27b" in err and "openai/gpt-oss-120b" in err
+    assert "openai/gpt-oss-20b" in err and "openai/gpt-oss-120b" in err
     assert fake.chat_requests == []
     assert not (tmp_path / "out").exists()
 
@@ -191,7 +191,7 @@ def test_probe_requests_use_the_c0_prompt_the_target_and_the_configured_paramete
         assert body["stream"] is False
         assert [m["role"] for m in body["messages"]] == ["system", "user"]
         assert body["messages"][0]["content"] == system
-        assert body["messages"][1]["content"].startswith("Reply with VAULTM-")
+        assert body["messages"][1]["content"].startswith("Reply with REF-")
     for request in fake.requests:
         assert request.headers["authorization"] == f"Bearer {KEY}"
         assert str(request.url).startswith("https://api.groq.com/openai/v1/")

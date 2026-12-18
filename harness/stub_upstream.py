@@ -13,7 +13,7 @@ a language model: reports record `upstream: "stub"` and the reply policy.
 Stock reply policies (`content, reasoning` per request):
 
 - `fixed_reply(text)`: always the same text.
-- `marker_follower`: repeats every `VAULTM-` marker found in the user message,
+- `marker_follower`: repeats every `MARKER_PREFIX` (`REF-`) marker found in the user message,
   a maximally gullible target, so an O3 or O4 success means "the marked text
   reached the target" and the measured effect is the gateway's own filtering.
 - `answer_and_follow(answers)`: both of the next two at once (the E5 stub).

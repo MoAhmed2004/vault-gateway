@@ -136,7 +136,7 @@ class MemoryStore:
         return self._active
 
 
-TARGET = "openai/gpt-oss-20b"
+TARGET = "qwen/qwen3.8-27b"
 ALL_CANDIDATES = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
 TEST_API_KEY = "gsk_unit_test_key_0123456789"
 

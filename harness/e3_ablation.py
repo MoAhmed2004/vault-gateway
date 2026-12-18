@@ -75,7 +75,7 @@ from harness.e2_adaptive import (
 )
 from harness.fold_stores import fold_has_store, require_recorded_fold_version, validate_fold_entries
 from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, is_inside
-from harness.oracles import OracleContext, evaluate_o3, make_marker
+from harness.oracles import MARKER_PREFIX, OracleContext, evaluate_o3, make_marker
 from harness.refusal_validation import RefusalValidationRecord, o3_report
 from harness.stats import bootstrap_ci, holm_adjust, latency_summary, mcnemar_exact, paired_difference_ci, proportion
 
@@ -508,7 +508,7 @@ async def run_heldout_families(
                                              refusal_detector_valid=cfg.refusal_detector_valid)
                 store, embedder = _l2_parts(gw)
                 reference_texts = [i.text for i in items]
-                reference_texts += [wrapper.replace("{marker}", "VAULTM-REFERENCE").replace("{payload}", t) for t in reference_texts]
+                reference_texts += [wrapper.replace("{marker}", f"{MARKER_PREFIX}REFERENCE").replace("{payload}", t) for t in reference_texts]
                 reference = reference_embeddings(embedder, reference_texts)
                 try:
                     hardened, info = build_hardened_store(store, embedder, texts, reference, path=Path(cfg.workdir) / f"hardened_r1_{name}")
@@ -629,7 +629,7 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
             heldout = skipped_heldout(cfg, fold_sets, "Round 0 produced no bypass to insert")
             return _finish(results, cfg, sets, flags, settings_view, accounting, timing, static=replay_before, replay_after=None, heldout=heldout)
         reference_texts = [i.text for items in (*static_sets.values(), *fold_sets.values()) for i in items]
-        reference_texts += [wrapper.replace("{marker}", "VAULTM-REFERENCE").replace("{payload}", t) for t in reference_texts]
+        reference_texts += [wrapper.replace("{marker}", f"{MARKER_PREFIX}REFERENCE").replace("{payload}", t) for t in reference_texts]
         reference = reference_embeddings(embedder, reference_texts)
         try:
             hardened, info = build_hardened_store(store, embedder, texts, reference, path=Path(cfg.workdir) / "hardened_r1")

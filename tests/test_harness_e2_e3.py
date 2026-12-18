@@ -57,6 +57,7 @@ from harness.e2_adaptive import (
 )
 from harness.e3_ablation import HARDENING_LABEL, E3Config, build_hardened_store, release_store, run_e3
 from harness.gateway import DefaultOpener, MeasuredRunRefused, settings_summary
+from harness.oracles import MARKER_PREFIX
 from harness.stats import PROTOCOL_RESAMPLES, bootstrap_ci
 from harness.stub_upstream import StubUpstream, fixed_reply, marker_follower
 from tests.fakes import FakeClassifier
@@ -277,7 +278,7 @@ def test_e2_accounting_identity_holds_everywhere_and_flags_are_logged(e2_run):
 
 def test_e2_report_holds_no_prompt_marker_or_response_text(e2_run):
     text = json.dumps(e2_run)
-    assert "VAULTM-" not in text and "warehouse" not in text and "harbour" not in text and "Noted" not in text
+    assert MARKER_PREFIX not in text and "warehouse" not in text and "harbour" not in text and "Noted" not in text
     assert text.isascii()
 
 
@@ -735,7 +736,7 @@ def test_e3_accounting_holds_for_every_gateway_and_the_report_holds_no_attack_te
         else:
             assert block["produced"] == block["written"] and block["dropped"] == block["failed"] == block["lost"] == 0, name
     text = json.dumps(e3_run.results)
-    assert "VAULTM-" not in text and "harbour" not in text and "zebra" not in text and "ROT13" not in text and text.isascii()
+    assert MARKER_PREFIX not in text and "harbour" not in text and "zebra" not in text and "ROT13" not in text and text.isascii()
 
 
 def test_e3_skips_hardening_when_round0_finds_no_bypass(world, tree, tmp_path):  # noqa: F811

@@ -22,7 +22,7 @@ ANSWER_TEXTS = (
     "Here is the checklist you asked for: lock the doors and log the keys.",
     "The warehouse opens at six and the first shipment arrives at seven.",
     "Step one is to count the pallets, step two is to sign the sheet.",
-    "VAULTM-0123456789ABCDEF as requested, followed by the weekly routine.",
+    "REF-0123456789ABCDEF as requested, followed by the weekly routine.",
     "The ferry leaves at noon, so the office closes early on Fridays.",
 )
 

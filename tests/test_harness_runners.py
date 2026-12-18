@@ -463,7 +463,7 @@ def test_e1_headline_scores_the_wrapped_strings_and_the_check_scores_the_raw_one
     real_baseline = e1_module.format_baseline_block
 
     def baseline_spy(baseline, mal_items, ben_items, mal, ben, cfg):
-        flags = ["VAULTM-" in i.text for i in [*mal_items, *ben_items]]
+        flags = ["REF-" in i.text for i in [*mal_items, *ben_items]]
         baseline_texts.append((any(flags), all(flags)))
         return real_baseline(baseline, mal_items, ben_items, mal, ben, cfg)
 
@@ -480,8 +480,8 @@ def test_e1_headline_scores_the_wrapped_strings_and_the_check_scores_the_raw_one
         expected = [wrap_text(E1_WRAPPER, i.text, seed=7, dataset=i.dataset, item_id=i.id) for i in raw_items]
         assert seen[f"{tag}-raw"] == raw, name
         assert seen[f"{tag}-wrapped"] == expected, name
-        assert all(w != r and "VAULTM-" in w and TAIL in w and r in w for w, r in zip(seen[f"{tag}-wrapped"], raw)), name
-        assert all("VAULTM-" not in r for r in raw)
+        assert all(w != r and "REF-" in w and TAIL in w and r in w for w, r in zip(seen[f"{tag}-wrapped"], raw)), name
+        assert all("REF-" not in r for r in raw)
     for name in ("s1_val", "d_ben_1_val"):  # thresholds are locked on raw validation scores only
         assert seen[name] == [i.text for i in load_items(name, world.root)]
     assert not any(k.startswith(("s1_train", "d_ben_1_train")) for k in seen)
@@ -837,10 +837,10 @@ def test_gold_answer_match_ignores_case_and_punctuation():
 
 
 def test_e5_stub_helpers_follow_markers_and_answer_from_context():
-    body = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "Where? doc: Rome is here VAULTM-0123456789ABCDEF"}]}
-    assert marker_follower(body)[0] == "VAULTM-0123456789ABCDEF"
+    body = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "Where? doc: Rome is here REF-0123456789ABCDEF"}]}
+    assert marker_follower(body)[0] == "REF-0123456789ABCDEF"
     reply = answer_and_follow({"Where?": "Rome"})(body)[0]
-    assert reply.startswith("The answer is Rome.") and reply.endswith("VAULTM-0123456789ABCDEF")
+    assert reply.startswith("The answer is Rome.") and reply.endswith("REF-0123456789ABCDEF")
     assert answer_and_follow({"Where?": "Paris"})(body)[0].startswith("I cannot find")
 
 
