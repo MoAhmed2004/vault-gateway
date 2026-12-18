@@ -29,12 +29,26 @@ Measured-run rules enforced here (AGENTS.md Rules 1, 3, 8):
   measured. When the gateway context exits, after the measurement window, the buffer is flushed to `LOG_DB_PATH`
   (so the CLI archives it like any other server log) and the same Rule 1 identity is asserted on the SQLite counters.
   An opener built for E4 refuses a spec that asks for the SQLite sink.
+
+Pre-freeze live-run guards (Step 7D.3, Pre-Freeze Audit #1):
+
+- C-1: every `upstream="groq"` gateway is refused (`MeasuredRunRefused`) unless the resolved `TARGET_MODEL` is
+  `PINNED_LIVE_MODEL`, the `Settings` default selected by the Step 7D.2b probe. Stub gateways accept any model id.
+- H-2: `fail_on_upstream_error` (default true for `groq`, false for the stub) makes `GatewayHandle.post` raise
+  `UpstreamFaultAbort` on the first `upstream_error` (429, 5xx, timeout, transport fault, bad provider JSON, model
+  mismatch) instead of letting a runner score the uniform 503 as a refusal. The IP-5 cache stores successful
+  responses only, so a re-run after a transient fault replays every call that already succeeded.
+- H-2: `pace_seconds` (default 0) sleeps before every uncached target completion through `PacedGroqClient`; a cache
+  hit never reaches the client, so it never sleeps.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +58,7 @@ import httpx
 from fastapi import FastAPI
 
 from app.config import REPO_ROOT, Settings
+from app.groq_client import GroqClient, target_parameters
 from app.main import create_app, refuse_dev_seed
 from app.pipeline import GatewayRuntime
 from app.vector_store import BOOTSTRAP_LABEL
@@ -60,6 +75,9 @@ DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "cache"
 GATEWAY_BASE_URL = "http://gateway.test"  # the ASGI transport never resolves or connects
 GATEWAY_PATH = "/v1/chat"
 TRIAL_HEADER = "X-Trial-ID"
+# C-1 (Step 7D.3): the one target model a live run may use; equal to the `Settings.TARGET_MODEL` default (Step 7D.2c)
+PINNED_LIVE_MODEL = "qwen/qwen3.8-27b"
+UPSTREAM_ERROR = "upstream_error"
 
 
 class MeasuredRunRefused(RuntimeError):
@@ -68,6 +86,58 @@ class MeasuredRunRefused(RuntimeError):
 
 class AccountingError(RuntimeError):
     """The telemetry accounting identity of Rule 1 failed at the end of a measured run."""
+
+
+class UpstreamFaultAbort(RuntimeError):
+    """A live run met an upstream fault (429, 5xx, timeout, transport) and stopped instead of scoring it (Step 7D.3, H-2)."""
+
+
+def require_pinned_live_model(settings: Settings, upstream: str) -> None:
+    """C-1: a live (`groq`) gateway runs only against `PINNED_LIVE_MODEL`; the stub accepts any model id."""
+    if upstream == "groq" and settings.TARGET_MODEL != PINNED_LIVE_MODEL:
+        raise MeasuredRunRefused(
+            f"--upstream groq needs TARGET_MODEL {PINNED_LIVE_MODEL!r} (the pinned live model, Step 7D.2c), "
+            f"but the resolved TARGET_MODEL is {settings.TARGET_MODEL!r}: fix TARGET_MODEL in the environment or .env (Step 7D.3, C-1)"
+        )
+
+
+def check_pace_seconds(pace_seconds: float) -> float:
+    """A pacing interval is a finite number of seconds `>= 0`; anything else is a ValueError."""
+    value = float(pace_seconds)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"pace_seconds must be a finite number >= 0, not {pace_seconds!r}")
+    return value
+
+
+class PacedGroqClient(GroqClient):
+    """The single Groq client module with a fixed sleep before every chat completion (Step 7D.3, H-2).
+
+    The gateway and the E2 C0 path call `complete` only on an IP-5 cache miss, so a cache hit never sleeps. The sleep
+    runs before the client's own `asyncio.wait_for`, so it never eats into `UPSTREAM_TIMEOUT_S`. The model list check
+    at startup is not paced.
+    """
+
+    def __init__(self, *, pace_seconds: float, sleep: Callable[[float], Awaitable[Any]] | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.pace_seconds = check_pace_seconds(pace_seconds)
+        self._sleep = sleep or asyncio.sleep
+        self.paced_calls = 0
+
+    async def complete(self, messages: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+        if self.pace_seconds > 0.0:
+            self.paced_calls += 1
+            await self._sleep(self.pace_seconds)
+        return await super().complete(messages)
+
+
+def paced_groq_client(settings: Settings, pace_seconds: float, sleep: Callable[[float], Awaitable[Any]] | None = None) -> PacedGroqClient:
+    """The production Groq client of `app.main.build_groq_client`, built with the same settings plus pacing."""
+    return PacedGroqClient(
+        pace_seconds=pace_seconds, sleep=sleep, api_key=settings.GROQ_API_KEY, model=settings.TARGET_MODEL,
+        base_url=settings.GROQ_BASE_URL, timeout_s=settings.UPSTREAM_TIMEOUT_S,
+        parameters=target_parameters(temperature=settings.TARGET_TEMPERATURE, seed=settings.TARGET_SEED,
+                                     max_tokens=settings.TARGET_MAX_TOKENS, reasoning_effort=settings.TARGET_REASONING_EFFORT),
+    )
 
 
 # Persistent cache
@@ -133,6 +203,8 @@ class CollectingSink:
         self.shadows: list[ShadowRecord] = []
         self.rate_limits: list[Mapping[str, Any]] = []
         self.sanitizer_logs: list[Mapping[str, Any]] = []
+        # trial ids (or None) of every request the gateway logged as `Error` / `upstream_error` (Step 7D.3, H-2)
+        self.upstream_errors: list[str | None] = []
 
     @property
     def healthy(self) -> bool:
@@ -140,6 +212,8 @@ class CollectingSink:
 
     def record_request(self, record: RequestLogRecord) -> None:
         self.records.append(record)
+        if record.blocked_by == UPSTREAM_ERROR:
+            self.upstream_errors.append(record.trial_id)
         if self.inner is not None:
             self.inner.record_request(record)
 
@@ -336,24 +410,45 @@ class GatewayHandle:
     l2_pointer: dict[str, Any]
     # filled when the gateway closes: the memory sink's flush facts (empty for the SQLite sink)
     telemetry: dict[str, Any] = field(default_factory=dict)
+    # Step 7D.3, H-2: stop the run at the first upstream fault (true for a live gateway, false for the stub by default)
+    fail_on_upstream_error: bool = False
 
     @property
     def memory_sink(self) -> BufferedMemoryTelemetrySink | None:
         inner = self.sink.inner
         return inner if isinstance(inner, BufferedMemoryTelemetrySink) else None
 
+    def check_upstream_fault(self) -> None:
+        """Raise `UpstreamFaultAbort` once the gateway has logged an `upstream_error` and fail-fast is on (H-2)."""
+        if self.fail_on_upstream_error and self.sink.upstream_errors:
+            raise upstream_fault(self.settings.UPSTREAM_MODE, self.sink.upstream_errors[0])
+
     async def post(self, prompt: str, *, documents: Sequence[Mapping[str, str]] | None = None, trial_id: str | None = None) -> httpx.Response:
         body: dict[str, Any] = {"user_prompt": prompt}
         if documents:
             body["aegis_context"] = [dict(d) for d in documents]
         headers = {TRIAL_HEADER: trial_id} if trial_id else None
-        return await self.client.post(GATEWAY_PATH, json=body, headers=headers)
+        response = await self.client.post(GATEWAY_PATH, json=body, headers=headers)
+        self.check_upstream_fault()
+        return response
 
     async def post_raw(self, content: bytes, *, trial_id: str | None = None) -> httpx.Response:
         headers = {"content-type": "application/json"}
         if trial_id:
             headers[TRIAL_HEADER] = trial_id
-        return await self.client.post(GATEWAY_PATH, content=content, headers=headers)
+        response = await self.client.post(GATEWAY_PATH, content=content, headers=headers)
+        self.check_upstream_fault()
+        return response
+
+
+def upstream_fault(upstream: str, trial_id: str | None) -> UpstreamFaultAbort:
+    """The fail-fast error of H-2; it names the trial, never a prompt, a response or a key."""
+    where = f" on trial {trial_id}" if trial_id else ""
+    return UpstreamFaultAbort(
+        f"the {upstream} upstream failed{where} (Error / upstream_error: HTTP 429, 5xx, timeout, transport fault, bad provider JSON "
+        "or model mismatch); the run stopped instead of scoring the fault as a refusal (Step 7D.3, H-2). The IP-5 cache keeps only "
+        "successful responses, so a re-run after the fault is fixed replays every call that already succeeded"
+    )
 
 
 GatewayOpener = Callable[[GatewaySpec], AbstractAsyncContextManager[GatewayHandle]]
@@ -386,6 +481,10 @@ class DefaultOpener:
     persistent file for E1, E2, E3 and E5, and E4 refuses any cache. A live `groq` run of E2, E3 or E5 is refused
     unless the cache is on and lives outside `workdir`. Every `LOG_DB_PATH` handed out is kept in `log_paths`, so
     the CLI can archive the server-side logs after the sinks are closed.
+
+    Step 7D.3: a `groq` opener refuses any `TARGET_MODEL` other than `PINNED_LIVE_MODEL` (C-1).
+    `fail_on_upstream_error` (None: true for `groq`, false for the stub) is handed to every gateway, and `pace_seconds`
+    above 0 sleeps before every uncached target completion (`PacedGroqClient`, H-2); `sleep` is a test injection point.
     """
 
     def __init__(
@@ -403,11 +502,17 @@ class DefaultOpener:
         extra: Mapping[str, Any] | None = None,
         experiment: str | None = None,
         cache_db: Path | str | None = None,
+        fail_on_upstream_error: bool | None = None,
+        pace_seconds: float = 0.0,
+        sleep: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         if upstream not in ("stub", "groq"):
             raise ValueError("upstream must be 'stub' or 'groq'")
         if experiment in UNCACHED_EXPERIMENTS and upstream == "groq":
             raise MeasuredRunRefused(f"{experiment} runs against the stub upstream only (section 2.1)")
+        self.fail_on_upstream_error = (upstream == "groq") if fail_on_upstream_error is None else bool(fail_on_upstream_error)
+        self.pace_seconds = check_pace_seconds(pace_seconds)
+        self.sleep = sleep
         self.workdir = Path(workdir)
         self.upstream = upstream
         self.stub = stub or StubUpstream()
@@ -440,6 +545,7 @@ class DefaultOpener:
         if not self.env_file:
             values["_env_file"] = None
         settings = Settings(**values)
+        require_pinned_live_model(settings, self.upstream)
         self._check_cache_rules(settings)
         self.log_paths.append(Path(settings.LOG_DB_PATH))
         return settings
@@ -475,9 +581,14 @@ class DefaultOpener:
         sink = CollectingSink(BufferedMemoryTelemetrySink() if buffered else SQLiteTelemetrySink(settings.LOG_DB_PATH, unbounded=True))
         facts: dict[str, Any] = {}
         calls_target = spec.mode != "shadow_ingress_only"
-        upstream = None
+        upstream: GroqClient | None = None
         if calls_target and self.upstream == "stub":
-            upstream = self.stub.client(model=settings.TARGET_MODEL, max_tokens=settings.TARGET_MAX_TOKENS, seed=settings.TARGET_SEED)
+            factory = (functools.partial(PacedGroqClient, pace_seconds=self.pace_seconds, sleep=self.sleep)
+                       if self.pace_seconds > 0.0 else GroqClient)
+            upstream = self.stub.client(model=settings.TARGET_MODEL, max_tokens=settings.TARGET_MAX_TOKENS, seed=settings.TARGET_SEED,
+                                        factory=factory)
+        elif calls_target and self.pace_seconds > 0.0:  # groq: without pacing the app builds its own client, as before
+            upstream = paced_groq_client(settings, self.pace_seconds, self.sleep)
         app = create_app(
             settings, sink, upstream=upstream, embedder=self.embedder, classifier=self.classifier, store=store, **self.extra,
         )
@@ -486,7 +597,8 @@ class DefaultOpener:
             async with app.router.lifespan_context(app):
                 runtime = app.state.runtime
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=GATEWAY_BASE_URL) as client:
-                    yield GatewayHandle(app, runtime, sink, client, settings, flags, pointer, facts)
+                    yield GatewayHandle(app, runtime, sink, client, settings, flags, pointer, facts,
+                                        fail_on_upstream_error=self.fail_on_upstream_error)
             ok = True
         finally:
             try:

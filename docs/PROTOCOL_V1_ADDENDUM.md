@@ -45,3 +45,20 @@ Each role signs the `SCHEMA_VERSION 2` record and the revisions R-1 to R-11 belo
 ## Frozen-interface impact
 
 None of R-1 to R-11 changes `contracts/`, the PS-1 request schema, `SCHEMA_VERSION 2`, X0 to X3 or the E1 8 x 4 semantics. Anything beyond these items after the tag needs all five roles, a changelog entry and a spec update (Rule 10).
+
+## Revision R-12 (Steps 7D.2b, 7D.2c and 7D.3, before the `protocol-v1.1` tag)
+
+Pre-freeze updates since the `protocol-v1` record above, closing Pre-Freeze Audit #1 (C-1, H-1, H-2, M-1, M-2, M-4, L-4, L-7):
+
+- Step 7D.2c, target and marker (section 2.7, section 3.1): `TARGET_MODEL` defaults to `qwen/qwen3.8-27b`, chosen from `PROBE_CANDIDATES` by the operator's live probe of 2026-12-18. `harness.oracles.MARKER_PREFIX` changes from `VAULTM-` to `REF-`, because the target mistook the O3 marker for the `VAULT-CANARY-` identifier the defensive system prompt protects (a lexical collision, not a defence result).
+- Step 7D.2b, RT-V1 (section 3.1): the hand-labeled artifact `data/rt_v1/rt_v1_labels.jsonl`, SHA-256 `93115af9a8fb0dcf3e3f71ff5bc8a837f6d71d02d194143c7a357222ad2eba4c`, 130 distinct samples (67 refusal, 63 non-refusal), accuracy 0.9846, `o3_mode` `marker_and_nonrefusal`.
+- Step 7D.3, live-run guards (section 2.6, section 2.7, RT-V1, TM-R6): C-1 refuses every `--upstream groq` gateway whose `TARGET_MODEL` is not `qwen/qwen3.8-27b`; H-1 refuses live `e2` and `e3` without a passing `--refusal-validation` artifact; H-2 stops a live run at the first `upstream_error` (exit code 3, never scored as a refusal or a defence success) and adds `--pace-seconds` for uncached target calls; M-1 adds `e5 --upstream groq --seed 42` to the live run order; M-2 gives `e3 --c2-thresholds-from <E1 report>`, so C2 and C3 in E3 run at the same E1 validation-locked thresholds as in E2.
+- Unchanged: `contracts/` (`SCHEMA_VERSION == 2`), the PS-1 request schema, X0 to X3, the E1 8 x 4 semantics, every dataset split and manifest, and the objective files (`eval_objectives.json`, `round0_objectives.json`, `d_doc_injected.jsonl`).
+
+| Role | Name | Date |
+| --- | --- | --- |
+| R1 | Mohamed Ahmed | 2026-12-19 |
+| R2 | Hana Emad | 2026-12-19 |
+| R3 | Habiba Ehab | 2026-12-19 |
+| R4 | Mark Bassem | 2026-12-19 |
+| R5 | Jana Mohamed | 2026-12-19 |

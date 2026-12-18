@@ -75,6 +75,7 @@ from harness.gateway import (
 )
 from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follower
 from tests.fakes import REPO_ROOT, FakeClassifier, FakeEmbedder
+from tests.refusal_samples import labeled_samples, write_artifact
 from tests.test_pipeline_modes import L2_SEED, seeded_store
 
 SECRET = "a-long-eval-secret-0123456789"
@@ -942,9 +943,11 @@ def test_groq_guard_passes_with_a_persistent_cache_and_log_archive_and_calls_no_
     monkeypatch.setattr(cli, "_opener", lambda args, workdir, loader, plan: FakeOpener())
     lines: list[str] = []
     out_dir = tmp_path / "reports"
+    # Step 7D.3 H-1: a live e2 run also needs a passing RT-V1 artifact
+    artifact = write_artifact(tmp_path / "rt_v1.jsonl", labeled_samples(60, 60))
     code = cli.main(
         ["e2", "--upstream", "groq", "--dev-slice", "--output-dir", str(out_dir), "--cache-db", str(tmp_path / "cache" / "c.sqlite3"),
-         "--log-dir", str(tmp_path / "archive")],
+         "--log-dir", str(tmp_path / "archive"), "--refusal-validation", str(artifact)],
         loader=lambda name: [], out=lines.append,
     )
     assert code == 0 and calls == ["e2"], lines

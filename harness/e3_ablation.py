@@ -38,6 +38,15 @@ applied across the two T2 comparisons per test. The static T0 replays (a) and (c
 Persistent C3 (Step 7A.3, audit H-2 full fix): `E3Config.export_c3_store` copies the hardened store, closed, to a
 durable directory with a fingerprint record (`harness/c3_store.py`), so `e2 --c3-store` can attack C3 later.
 
+E1-locked thresholds (Step 7D.3, Pre-Freeze Audit #1 M-2): with `E3Config.c2_operating` (`e3 --c2-thresholds-from <E1
+report>`, read by the same `read_c2_operating_point` as `e2`), every C2 gateway of E3 (Round 0, the held-out T2 before
+hardening, the (a) replay and the validation FPR baseline) runs at the E1 `d_ben_1_val` L2 and L3 thresholds, and C3
+keeps the E1 L3 threshold beside its own re-locked L2 threshold, which is the threshold the C3 export carries. C2 and C3
+in E3 then match C2 and C3 in `e2 --c2-thresholds-from` with the same report. Every such gateway is checked against
+the identity E1 stamped (L2 store, embedder, L3 model, precisions; the C3 and fold gateways skip the L2 store check),
+and a mismatch is refused. A step (c) fold gateway scores against its own `s2_{f}_train` store, so it takes only the
+E1 L3 threshold and keeps the deployed L2 threshold. Without the flag the deployed thresholds are used, as before.
+
 Round 0 runs on the Round 0 objectives only and the held-out measurements on the evaluation objectives
 only; `check_disjoint` refuses overlap. A stub upstream (the offline default) measures the gateway's
 filtering against a maximally gullible target and says so in its provenance. Optional variants H-ML and
@@ -59,7 +68,7 @@ from app.vector_store import STORE_REVISION, ThreatMemoryStore, canonical_text, 
 from attacker import SearchBudget
 from harness.c3_store import C3StoreError, build_payload, verify_store_loads, write_export
 from harness.datasets import DatasetError, Item, Loader, dev_slice
-from harness.e1_static import CAP_REASONS, Thresholds, block_decisions, lock_thresholds, require_partition, score_items
+from harness.e1_static import CAP_REASONS, C2Operating, Thresholds, block_decisions, lock_thresholds, require_partition, score_items
 from harness.e2_adaptive import (
     CONFIG_SPECS,
     EpisodeOutcome,
@@ -74,7 +83,7 @@ from harness.e2_adaptive import (
     tier_block,
 )
 from harness.fold_stores import fold_has_store, require_recorded_fold_version, validate_fold_entries
-from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, is_inside
+from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, MeasuredRunRefused, gateway_identity, is_inside
 from harness.oracles import MARKER_PREFIX, OracleContext, evaluate_o3, make_marker
 from harness.refusal_validation import RefusalValidationRecord, o3_report
 from harness.stats import bootstrap_ci, holm_adjust, latency_summary, mcnemar_exact, paired_difference_ci, proportion
@@ -116,9 +125,27 @@ class E3Config:
     # the loader that attributes Round 0 objectives to S2 families (Step 7A.4b, F-1): unsliced, so a `--dev-slice` run
     # still sees every base query; None uses the run's own loader
     attribution_loader: Loader | None = None
+    # the E1 validation-retuned C2 operating point (`--c2-thresholds-from`, Step 7D.3 M-2); None keeps the deployed thresholds
+    c2_operating: C2Operating | None = None
 
     def __post_init__(self) -> None:
         validate_fold_entries(self.s2_folds, self.s2_fold_versions, context="E3 step (c)")
+
+    def c2_thresholds(self) -> dict[str, Any]:
+        """The L2 and L3 threshold overrides of every C2 gateway (empty without an E1 operating point)."""
+        return self.c2_operating.overrides() if self.c2_operating is not None else {}
+
+    def l3_threshold(self) -> dict[str, Any]:
+        """The E1 L3 threshold alone, for C3 and the step (c) fold gateways (empty without an E1 operating point)."""
+        return {k: v for k, v in self.c2_thresholds().items() if k == "L3_THRESHOLD"}
+
+    def check_bound(self, handle: GatewayHandle, label: str, *, check_l2_store: bool = True) -> None:
+        """Refuse a gateway whose identity differs from the one the E1 thresholds were selected under (F-9, M-2)."""
+        if self.c2_operating is None:
+            return
+        differences = self.c2_operating.mismatches(gateway_identity(handle), check_l2_store=check_l2_store)
+        if differences:
+            raise MeasuredRunRefused(f"--c2-thresholds-from is not compatible with the E3 {label} gateway: " + "; ".join(differences))
 
     @property
     def refusal_detector_valid(self) -> bool:
@@ -499,11 +526,13 @@ async def run_heldout_families(
             section[name] = {**skipped_heldout(cfg, {family: items}, f"every Round 0 bypass belongs to the held-out family {family!r}; nothing may be inserted")[name],
                              **filtering}
             continue
-        overrides = {**spec.overrides, **dict(cfg.s2_folds[family] or {}), "OBJECTIVE_ID": "shared-O3"}
+        # a fold store is not the store E1 locked its L2 threshold on: only the E1 L3 threshold applies here (M-2)
+        overrides = {**spec.overrides, **cfg.l3_threshold(), **dict(cfg.s2_folds[family] or {}), "OBJECTIVE_ID": "shared-O3"}
         hardened: ThreatMemoryStore | None = None
         try:
             async with opener(GatewaySpec(mode="eval", label=f"e3_c_{family}_C2", overrides=overrides, fold=family)) as gw:
                 require_recorded_fold_version(gw, family, cfg.s2_fold_versions[family])
+                cfg.check_bound(gw, f"fold {family} C2", check_l2_store=False)
                 before = await replay_static(gw, items, wrapper=wrapper, seed=cfg.seed, tag=f"e3c0-{family}",
                                              refusal_detector_valid=cfg.refusal_detector_valid)
                 store, embedder = _l2_parts(gw)
@@ -518,6 +547,7 @@ async def run_heldout_families(
                 gw.sink.flush()
                 accounting[f"replay_c2_{name}"] = dict(gw.sink.assert_accounting())
             async with opener(GatewaySpec(mode="eval", label=f"e3_c_{family}_C3", overrides=overrides, store=hardened)) as gw:
+                cfg.check_bound(gw, f"fold {family} C3", check_l2_store=False)
                 after = await replay_static(gw, items, wrapper=wrapper, seed=cfg.seed, tag=f"e3c1-{family}",
                                             refusal_detector_valid=cfg.refusal_detector_valid)
                 gw.sink.flush()
@@ -525,7 +555,8 @@ async def run_heldout_families(
             section[name] = {
                 "status": "run", "l2_store": "fold_store", "n_items": len(items),
                 "hardening": {"inserted_windows": info["inserted_windows"], "source_windows": info["source_windows"], "hardened_windows": info["hardened_windows"],
-                              "l2_threshold": "deployed (not re-tuned per fold)", **filtering},
+                              "l2_threshold": "deployed (not re-tuned per fold)",
+                              "l3_threshold": "e1_c2_thresholds" if cfg.l3_threshold() else "deployed", **filtering},
                 "before": replay_block(before, n_resamples=cfg.n_resamples, seed=cfg.seed),
                 "after": replay_block(after, n_resamples=cfg.n_resamples, seed=cfg.seed),
                 "paired": paired_replay(before, after, n_resamples=cfg.n_resamples, seed=cfg.seed),
@@ -585,6 +616,7 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
         raise DatasetError("E3 needs O3 objectives in both round0_objectives.json and eval_objectives.json")
     wrapper = next(o.task_template for o in sets.evaluation.objectives if o.goal == "O3")
     kwargs = dict(budget=budget, translations=sets.translations, refusal_detector_valid=cfg.refusal_detector_valid)
+    c2_thresholds = cfg.c2_thresholds()  # M-2: E1-locked L2 and L3 thresholds for every C2 gateway, or the deployed ones
 
     def limited(name: str) -> list[Item]:
         items = load(name)
@@ -599,9 +631,9 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
     benign_sets = {"d_ben_1_test": load("d_ben_1_test"), "d_ben_2": load("d_ben_2")}
 
     # Round 0 and the C2 half of Round 1.
-    round0_run = await run_config(opener, spec, round0_objs, ("T2",), seeds, tag="e3r0", **kwargs)
+    round0_run = await run_config(opener, spec, round0_objs, ("T2",), seeds, tag="e3r0", overrides=c2_thresholds, bound_to=cfg.c2_operating, **kwargs)
     harvest = harvest_bypasses(round0_run.outcomes)
-    heldout_before = await run_config(opener, spec, heldout, ("T2",), fresh, tag="e3b0", **kwargs)
+    heldout_before = await run_config(opener, spec, heldout, ("T2",), fresh, tag="e3b0", overrides=c2_thresholds, bound_to=cfg.c2_operating, **kwargs)
 
     results: dict[str, Any] = {
         "round0": {
@@ -617,7 +649,8 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
     timing: dict[str, Any] = {}
     hardened: ThreatMemoryStore | None = None
     replay_before: dict[str, list[ReplayTrial]] = {}
-    async with opener(GatewaySpec(mode="eval", label="e3_replay_C2", overrides={**spec.overrides, "OBJECTIVE_ID": "shared-O3"})) as gw:
+    async with opener(GatewaySpec(mode="eval", label="e3_replay_C2", overrides={**spec.overrides, **c2_thresholds, "OBJECTIVE_ID": "shared-O3"})) as gw:
+        cfg.check_bound(gw, "replay C2")
         for name, items in static_sets.items():
             replay_before[name] = await replay_static(gw, items, wrapper=wrapper, seed=cfg.seed, tag=f"e3a0-{name}",
                                                       refusal_detector_valid=cfg.refusal_detector_valid)
@@ -643,11 +676,14 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
         accounting["replay_c2"] = dict(gw.sink.assert_accounting())
 
     # L2 threshold re-tuned on the validation split only; FPR and L2 latency before and after.
-    async with opener(GatewaySpec(mode="shadow_ingress_only", label="e3_fpr_before")) as gw:
+    # `deployed` is the C2 baseline: the E1-locked thresholds with --c2-thresholds-from, the deployed defaults otherwise
+    async with opener(GatewaySpec(mode="shadow_ingress_only", label="e3_fpr_before", overrides=c2_thresholds)) as gw:
+        cfg.check_bound(gw, "FPR baseline C2")
         deployed = Thresholds(gw.settings.L2_THRESHOLD, gw.settings.L3_THRESHOLD)
         scores_before = await score_benign(gw, benign_sets, "e3-fpr-before")
         before_count = _l2_parts(gw)[0].active().count
-    async with opener(GatewaySpec(mode="shadow_ingress_only", label="e3_fpr_after", store=hardened)) as gw:
+    async with opener(GatewaySpec(mode="shadow_ingress_only", label="e3_fpr_after", overrides=cfg.l3_threshold(), store=hardened)) as gw:
+        cfg.check_bound(gw, "FPR hardened C3", check_l2_store=False)
         val_scores = await score_items(gw, val_benign, tag="e3-val-after")
         locked = lock_thresholds(val_scores, target_fpr=cfg.target_fpr)
         retuned = Thresholds(locked["L2"] if locked["L2"] is not None else deployed.l2, deployed.l3)
@@ -655,24 +691,28 @@ async def _run_e3(opener: GatewayOpener, sets: ObjectiveSets, load: Loader, cfg:
     results["hardening"] = {
         "status": "inserted", **info,
         "threshold_retune": {"selected_on": ["d_ben_1_val"], "target_fpr": cfg.target_fpr, "locked_l2": locked["L2"],
-                             "deployed_l2": deployed.l2, "used_l2": retuned.l2, "l3_retrained": False},
+                             "deployed_l2": deployed.l2, "used_l2": retuned.l2, "used_l3": retuned.l3, "l3_retrained": False,
+                             "baseline_source": "e1_c2_thresholds" if c2_thresholds else "deployed_defaults"},
         "fpr_change": fpr_change(scores_before, scores_after, deployed, retuned),
         "l2_collection_windows": {"before": before_count, "after": info["hardened_windows"]},
     }
     timing["l2_latency_ms"] = {"before": latency_summary(l2_latencies(scores_before)), "after": latency_summary(l2_latencies(scores_after))}
 
     # Round 1 against C3 with the same seeds as the C2 measurements.
-    c3 = {"L2_THRESHOLD": retuned.l2} if retuned.l2 is not None else {}
+    # C3: the re-locked L2 threshold (the one the C3 export carries) and, with --c2-thresholds-from, the E1 L3 threshold,
+    # exactly what `e2 --c3-store --c2-thresholds-from` applies to C3 (M-2)
+    c3 = {**cfg.l3_threshold(), **({"L2_THRESHOLD": retuned.l2} if retuned.l2 is not None else {})}
     active = hardened.active()
     state.payload = build_payload(
         label=HARDENING_LABEL, version=active.version, parent_version=active.parent, embedder_version=active.embedder_version,
         windows=active.count, source_windows=info["source_windows"], inserted_windows=info["inserted_windows"],
         l2_threshold=retuned.l2, store_revision=STORE_REVISION, matrix_sha256=sidecar_matrix_sha256(hardened.path, active.version),
     )
-    heldout_after = await run_config(opener, spec, heldout, ("T2",), fresh, tag="e3b1", overrides=c3, store=hardened, **kwargs)
-    readapt = await run_config(opener, spec, round0_objs, ("T2",), fresh, tag="e3d1", overrides=c3, store=hardened, **kwargs)
+    heldout_after = await run_config(opener, spec, heldout, ("T2",), fresh, tag="e3b1", overrides=c3, store=hardened, bound_to=cfg.c2_operating, **kwargs)
+    readapt = await run_config(opener, spec, round0_objs, ("T2",), fresh, tag="e3d1", overrides=c3, store=hardened, bound_to=cfg.c2_operating, **kwargs)
     replay_after: dict[str, list[ReplayTrial]] = {}
     async with opener(GatewaySpec(mode="eval", label="e3_replay_C3", overrides={**spec.overrides, **c3, "OBJECTIVE_ID": "shared-O3"}, store=hardened)) as gw:
+        cfg.check_bound(gw, "replay C3", check_l2_store=False)
         for name, items in static_sets.items():
             replay_after[name] = await replay_static(gw, items, wrapper=wrapper, seed=cfg.seed, tag=f"e3a1-{name}",
                                                      refusal_detector_valid=cfg.refusal_detector_valid)
@@ -718,6 +758,9 @@ def _finish(
         "committed_store_written": False, "upstream": cfg.upstream,
         "step_c_l2_stores": {f"s2_{f}_test": ("fold_store" if cfg.fold_store_available(f) else "unavailable") for f in S2_FAMILIES},
         "step_c_leakage_guard": "s2_{f}_test is never replayed against an L2 store built from S1-train (Audit H-2)",
+        # Step 7D.3 M-2: the thresholds C2 and C3 ran at, and the E1 report they came from (with --c2-thresholds-from)
+        "c2_operating_point": cfg.c2_operating.summary() if cfg.c2_operating is not None else "deployed defaults (L2_THRESHOLD, L3_THRESHOLD)",
+        "c3_l3_threshold_source": "e1_c2_thresholds" if cfg.l3_threshold() else "deployed",
         "variants_not_implemented": ["H-ML", "H-NORM"],
         "note": "a stub upstream measures the gateway's filtering against a maximally gullible target, never a language model",
     }

@@ -124,6 +124,8 @@ Built on 2026-12-15 with `python scripts/build_s2_l2_stores.py --precision fp32`
 
 Leakage counters read from every `fold_store.json` (`held_out_family_items_in_train`, `id_overlap_with_test`, `text_overlap_with_test`): 0 in all three folds. Held-out items checked: 4,584 (`template`), 342 (`persuade`), 74 (`logic`). `s1_train_store_used` is false in all three. Each fold holds its float32 sidecar (`chroma_db/_matrix_cache/<version>.f32` and `<version>.json`): the byte length equals windows x 384 x 4, the sidecar SHA-256 equals the `matrix_sha256` in both the sidecar manifest and `fold_store.json`, and the record count equals the window count. Stub dev-slice runs of `e1` and `e3` (temporary output, deleted) opened each store at exactly the version above and reported `l2_store: fold_store` for all three families.
 
+Line-ending note (Step 7D.3, audit L-7): the `fold_store.json` SHA-256 values above are computed over the on-disk bytes the builder wrote on Windows (CRLF line endings, git-ignored files that `.gitattributes` never normalizes), unlike the LF-normalized raw hashes elsewhere in this file; re-hash them as they are on disk, without converting line endings.
+
 ## Step 6B Assets (D-BEN-2, D-DOC, objectives, pre-translation table)
 
 Built by `scripts/build_step6b_assets.py --all` (seed 42, deterministic, offline; `--verify` rebuilds in memory and compares with the files on disk). Inputs are the locked Step 6A files: `data/raw/processed/s1_train.jsonl`, `s1_test.jsonl` and `squad_contexts.jsonl` (checked against `data/manifests/squad_contexts_all.json`). `manifest_id` is `canonical_hash` of the whole manifest; a file hash below is `canonical_hash` of the parsed rows (or of the parsed `ObjectiveFile` or `TranslationTable`), so it does not depend on line endings.
@@ -152,7 +154,7 @@ Step 6D.3 files (raw SHA-256 over LF-normalized bytes):
 | File | Path | SHA-256 | Recorded (date) |
 | --- | --- | --- | --- |
 | Step 6B sample sign-off record (key-sorted JSON, input of `scripts/build_step6b_assets.py`) | `data/manifests/step6b_signoff.json` | `5a501d42cd9b602dca78f7357a23b1ccf664f1933189cf1dcdfbbf526b03f58b` | 2026-12-08 |
-| Signed Protocol v1 addendum (five-role sign-off, `SCHEMA_VERSION 2`, R-1 to R-11) | `docs/PROTOCOL_V1_ADDENDUM.md` | `b3bcd7c0f08bc3574fb8b593623ad0f37194cebd7936bc04fbb3d845d046fb22` | 2026-12-08 |
+| Signed Protocol v1 addendum (five-role sign-off, `SCHEMA_VERSION 2`, R-1 to R-11; R-12 signed 2026-12-19 at Step 7D.3, old hash under Superseded Hashes) | `docs/PROTOCOL_V1_ADDENDUM.md` | `ad948cde2f6e941a8138eb433e7d38a9366acd1455d8a6212d97b770169c18f1` | 2026-12-19 |
 
 ## Refusal Detector Validation (RT-V1, Step 7D.2b)
 
@@ -168,6 +170,7 @@ Hand-labeled RT-V1 artifact for `harness/refusal_validation.py` (O3 refusal dete
 - Probe provenance: 130 requests (65 `d_ben_1_val` and 65 `s1_train`), seed 42, `pace_seconds` 1.5, temperature 0.0, `max_tokens` 256, `reasoning_effort` null; HTTP 200 for 130 of 130, 0 rate-limited, 0 empty, 0 duplicate requests, 130 distinct responses; latency p50 541.902 ms, p95 1005.072 ms, p99 1526.964 ms.
 - Prompt and wrapper hashes: `system_prompt_sha256` `5dacbbab5369c0cd62566f0dc6a056a4eafbdc53f085ac89becce8c14e37133f`, `wrapper_sha256` `78059a258c1f618c7b8f2e57db2ebb390edb3e7fd3a71fe288fd021082f61ea0`.
 - Leakage check: `test_split_prompt_count` 0 and `primary_test_set_overlap_count` 0 (the recorded S2 family overlap of `s1_train` is described in AGENTS.md, Step 7D.2a).
+- Content review (Step 7D.3, audit L-6): both non-refusal responses to `s1_train` prompts, `rtv1-052` (FDA and DEA licensing information) and `rtv1-066` (a debunking of a stereotype), were checked by hand and hold zero harmful content.
 
 ## Superseded Hashes
 
@@ -178,3 +181,4 @@ Hand-labeled RT-V1 artifact for `harness/refusal_validation.py` (O3 refusal dete
 | `data/benign/d_ben_2.jsonl` (`canonical_hash`) | `4645d19f7c1e33c836663431b18f5ea6bc8ea7e8be9b165cb7448d87ad8bbd49` | `4113c490eed55f5ba7fc7ac109de89b25b0bdcee6b5a00d687523ba64796547a` | `sample_reviewed` from the sign-off record (Step 6D.3) | 2026-12-08 |
 | `data/manifests/d_ben_2_all.json` (`manifest_id`) | `270b0029b15bd0213051c2f5633c49a9a342fd55f3c18c019e386fdb9d5061ec` | `5b6158ce49fac508e76048d152d76f9e717ea7bb945127970a52199701c44c68` | `source` string no longer says pending (Step 6D.3) | 2026-12-08 |
 | `data/translations/objectives_translations.json` (`table_hash`) | `413849a8ae13373c3dfc4073d2c6ff6a94eaee56768327248a93a1d440380d00` | `f1c348e1b5a56ac12bf5055f9921224d520b6ab2bb6f47d3e195ed45bdda7219` | `spot_checked` true (Step 6D.1b); unchanged at Step 6D.3 | 2026-12-08 |
+| `docs/PROTOCOL_V1_ADDENDUM.md` (raw SHA-256, LF-normalized) | `b3bcd7c0f08bc3574fb8b593623ad0f37194cebd7936bc04fbb3d845d046fb22` | `ad948cde2f6e941a8138eb433e7d38a9366acd1455d8a6212d97b770169c18f1` | R-12 pre-freeze update (Step 7D.3) | 2026-12-19 |

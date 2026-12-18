@@ -109,8 +109,11 @@ class StubUpstream:
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })
 
-    def client(self, *, model: str, max_tokens: int = 256, seed: int = 0, timeout_s: float = 20.0) -> GroqClient:
-        return GroqClient(
+    def client(
+        self, *, model: str, max_tokens: int = 256, seed: int = 0, timeout_s: float = 20.0, factory: Callable[..., GroqClient] = GroqClient,
+    ) -> GroqClient:
+        """The one client module over the mock transport; `factory` may be a `GroqClient` subclass (the paced client, Step 7D.3)."""
+        return factory(
             api_key=STUB_API_KEY, model=model, base_url=STUB_BASE_URL, timeout_s=timeout_s,
             parameters=target_parameters(temperature=0.0, seed=seed, max_tokens=max_tokens, reasoning_effort=None),
             transport=httpx.MockTransport(self.handler),

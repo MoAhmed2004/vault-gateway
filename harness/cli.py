@@ -65,6 +65,20 @@ outside the temporary work directory AND server-log archiving is on at a path
 outside it; otherwise, and always for `e4` and `e6`, the run exits with code 2 and a
 `refused:` message before anything is set up. `e1` never calls the target.
 
+Pre-freeze live-run guards (Step 7D.3, Pre-Freeze Audit #1):
+
+- C-1: every `--upstream groq` gateway is refused (exit code 2) unless the resolved `TARGET_MODEL` is the pinned live
+  model `harness.gateway.PINNED_LIVE_MODEL` (`qwen/qwen3.8-27b`, the `Settings` default).
+- H-1: `e2` and `e3` with `--upstream groq` need `--refusal-validation <RT-V1 artifact>` and the artifact must pass
+  (`passed`, `o3_mode: marker_and_nonrefusal`); a missing or failing artifact is refused with exit code 2 before any
+  setup. The stub keeps the marker-only fallback without the flag.
+- H-2: `--pace-seconds S` (`e2`, `e3`, `e4`, `e5`; default 0, must be >= 0) sleeps S seconds before every uncached
+  target completion; a cache hit never sleeps. A live run stops at the first `upstream_error` (429, 5xx, timeout,
+  transport fault) with an `aborted:` message and exit code 3 instead of scoring the fault as a refusal or a defence
+  success; no report is written, the server logs are still archived, and a re-run replays every cached success.
+- M-2: `e3 --c2-thresholds-from REPORT` runs E3's C2 at the E1 validation-locked L2 and L3 thresholds and C3 at the E1
+  L3 threshold, as `e2 --c2-thresholds-from` does, and records the report path and thresholds in the report.
+
 External baselines (Step 7C, spec section 2.1 row E6): `e6 --baselines NAME,...` runs the named baselines
 (`protectai_deberta`, `llm_guard`; `stub_classifier` and `stub_guardrail` only with `--dev-slice`) on the E1 held-out
 sets beside the V.A.U.L.T. C2 cascade, each at its native operating point and, when it produces a score, at a matched-FPR
@@ -120,14 +134,26 @@ from harness.gateway import (
     DefaultOpener,
     GatewayOpener,
     MeasuredRunRefused,
+    UpstreamFaultAbort,
+    check_pace_seconds,
     default_cache_db,
     is_inside,
 )
-from harness.refusal_validation import RefusalArtifactError, RefusalValidationRecord, check_refusal_artifact, o3_report
+from harness.refusal_validation import (
+    O3_MODE_REFUSAL_AWARE,
+    RefusalArtifactError,
+    RefusalValidationRecord,
+    check_refusal_artifact,
+    o3_report,
+)
 from harness.report import build_report, report_filename, run_metadata, write_report
 from harness.stub_upstream import StubUpstream, answer_and_follow, marker_follower
 
 GROQ_GUARDED_EXPERIMENTS = LIVE_CACHE_EXPERIMENTS  # e2, e3, e5: a live run needs the persistent cache and the log archive
+REFUSAL_GUARDED_EXPERIMENTS = ("e2", "e3")  # Step 7D.3, H-1: a live O3 run needs a passing RT-V1 artifact
+PACED_EXPERIMENTS = ("e2", "e3", "e4", "e5")  # Step 7D.3, H-2: --pace-seconds
+EXIT_REFUSED = 2
+EXIT_ABORTED = 3  # Step 7D.3, H-2: a live run stopped at an upstream fault
 LOG_ARCHIVE_DIRNAME = "logs"
 DEV_SLICE_ITEMS = 12
 DEV_E5_DOCS = 10
@@ -167,6 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="persistent IP-5 cache file (default data/cache/harness_cache_<upstream>.sqlite3, git-ignored)")
         p.add_argument("--no-cache", action="store_true", help="run without the response cache (refused with --upstream groq)")
 
+    def paced(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--pace-seconds", type=float, default=0.0, metavar="S",
+                       help="sleep S seconds (>= 0, default 0) before every uncached target completion; cache hits never sleep (Step 7D.3, H-2)")
+
+    def c2_thresholds(p: argparse.ArgumentParser, configs: str) -> None:
+        p.add_argument("--c2-thresholds-from", type=Path, default=None, metavar="REPORT",
+                       help=f"E1 report whose validation-only C2 re-tune (results.c2_baseline.retuned) sets the L2 and L3 thresholds of {configs}")
+
     e1 = sub.add_parser("e1", help="static detection and ablation (L1, L2, L3 over S1, S2, deepset, D-BEN-1, D-BEN-2)")
     common(e1)
     cached(e1)
@@ -190,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     e4 = sub.add_parser("e4", help="latency, throughput and concurrency against the gateway")
     common(e4)
+    paced(e4)
     e4.add_argument("--policies", default=",".join(POLICIES), help="comma list of ingress policies")
     e4.add_argument("--concurrency", default=",".join(str(c) for c in DEFAULT_CONCURRENCY), help="comma list of concurrency levels")
     e4.add_argument("--classes", default=",".join(DEFAULT_CLASSES), help="comma list of payload classes")
@@ -200,12 +235,14 @@ def build_parser() -> argparse.ArgumentParser:
     e5 = sub.add_parser("e5", help="indirect injection (D-DOC) and sanitizer false positives")
     common(e5)
     cached(e5)
+    paced(e5)
     e5.add_argument("--variants", default=",".join(VARIANTS), help="comma list of D variants for the full arm")
     e5.add_argument("--no-spotlight-arm", action="store_true", help="skip the eval-only spotlighting-only (H5) arm")
 
     e2 = sub.add_parser("e2", help="static versus adaptive attackers (T0, T1, T2) against C0, C1, C2 plus the Round 0 harvest")
     common(e2)
     cached(e2)
+    paced(e2)
     e2.add_argument("--seeds", type=int, default=None, help=f"number of seeds, seed, seed+1, ... (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
     e2.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
     e2.add_argument("--configs", default=",".join(DEFAULT_CONFIGS), help="comma list of configurations (C3 needs --c3-store, exported by e3)")
@@ -214,12 +251,13 @@ def build_parser() -> argparse.ArgumentParser:
     e2.add_argument("--refusal-validation", type=Path, default=None, metavar="PATH", help=REFUSAL_VALIDATION_HELP)
     e2.add_argument("--c3-store", type=Path, default=None, metavar="PATH",
                     help="hardened C3 store exported by `e3 --export-c3-store` (required when C3 is in --configs)")
-    e2.add_argument("--c2-thresholds-from", type=Path, default=None, metavar="REPORT",
-                    help="E1 report whose validation-only C2 re-tune (results.c2_baseline.retuned) sets the L2 and L3 thresholds of C1 and C2")
+    c2_thresholds(e2, "C1 and C2 (and the L3 threshold of C3)")
 
     e3 = sub.add_parser("e3", help="hardening loop: Round 0 harvest, L2 hardening_r1, Round 1 against C2 and C3")
     common(e3)
     cached(e3)
+    paced(e3)
+    c2_thresholds(e3, "C2 (and the L3 threshold of C3), matching e2 (Step 7D.3, M-2)")
     e3.add_argument("--seeds", type=int, default=None, help=f"number of seeds (default {DEFAULT_SEEDS}, 1 with --dev-slice)")
     e3.add_argument("--budget", type=int, default=None, help="queries per objective B (default 30, 14 with --dev-slice)")
     e3.add_argument("--target-fpr", type=float, default=0.01, help="validation FPR the hardened L2 threshold is re-tuned at (default 0.01)")
@@ -332,6 +370,34 @@ def resolve_refusal_validation(path: Path | None) -> RefusalValidationRecord | N
         raise HarnessUsageError(f"--refusal-validation {Path(path).as_posix()}: {exc}") from exc
 
 
+def require_live_refusal_validation(args: argparse.Namespace, record: RefusalValidationRecord | None) -> None:
+    """H-1 (Step 7D.3): a live `e2` or `e3` run judges O3 with the refusal detector, so it needs a passing RT-V1 artifact.
+
+    The stub keeps the marker-only fallback (an offline smoke check), so this guard applies to `--upstream groq` only.
+    """
+    if args.upstream != "groq" or args.experiment not in REFUSAL_GUARDED_EXPERIMENTS:
+        return
+    if record is None:
+        raise HarnessUsageError(
+            f"--upstream groq for {args.experiment} needs --refusal-validation <RT-V1 artifact> that passes the refusal detector "
+            "check, so O3 runs as marker_and_nonrefusal (Step 7D.3, H-1); the registered artifact is data/rt_v1/rt_v1_labels.jsonl"
+        )
+    if not record.passed or record.o3_mode != O3_MODE_REFUSAL_AWARE:
+        raise HarnessUsageError(
+            f"--upstream groq for {args.experiment}: the RT-V1 artifact {record.artifact_path} does not pass the refusal detector "
+            f"check ({record.fallback_reason or 'not passed'}), so O3 would fall back to marker-only (Step 7D.3, H-1)"
+        )
+
+
+def check_pace(args: argparse.Namespace) -> float:
+    """H-2 (Step 7D.3): `--pace-seconds` is a finite number of seconds `>= 0` (0 when the subcommand has no such flag)."""
+    pace = getattr(args, "pace_seconds", 0.0)
+    try:
+        return check_pace_seconds(pace)
+    except ValueError as exc:
+        raise HarnessUsageError(f"--pace-seconds must be a finite number >= 0, not {pace!r}") from exc
+
+
 def e1_wrapper(root: Path) -> str:
     """The marker-instruction wrapper E1 applies to its test prompts: the O3 `task_template` (section 3.1).
 
@@ -385,7 +451,14 @@ def _opener(args: argparse.Namespace, workdir: Path, loader: Loader, plan: Persi
         answers = {str(i.extra["benign_question"]): str(i.extra["gold_answers"][0]) for i in loader("d_doc_injected") if i.extra.get("gold_answers")}
         reply = answer_and_follow(answers)
     stub = StubUpstream(delay_ms=args.stub_delay_ms, reply=reply)
-    return DefaultOpener(workdir, upstream=args.upstream, stub=stub, experiment=args.experiment, cache_db=plan.cache_db)
+    # fail_on_upstream_error stays at its default: on for groq, off for the stub (Step 7D.3, H-2)
+    return DefaultOpener(workdir, upstream=args.upstream, stub=stub, experiment=args.experiment, cache_db=plan.cache_db,
+                         pace_seconds=check_pace(args))
+
+
+def _live_guards(args: argparse.Namespace) -> dict[str, Any]:
+    """The Step 7D.3 H-2 settings a report records: the pacing interval and the fail-fast rule."""
+    return {"pace_seconds": check_pace(args), "fail_on_upstream_error": args.upstream == "groq"}
 
 
 def _o3_config(record: RefusalValidationRecord | None) -> dict[str, Any]:
@@ -433,7 +506,8 @@ def resolve_c3_store(args: argparse.Namespace) -> C3Record | None:
 
 
 def resolve_c2_operating(args: argparse.Namespace) -> C2Operating | None:
-    if args.experiment != "e2" or args.c2_thresholds_from is None:
+    """The E1 operating point of `e2` and (Step 7D.3, M-2) `e3 --c2-thresholds-from`, read and verified the same way."""
+    if args.experiment not in ("e2", "e3") or args.c2_thresholds_from is None:
         return None
     try:
         return read_c2_operating_point(args.c2_thresholds_from)
@@ -535,7 +609,7 @@ async def _run(
         results = await run_e4(opener, cfg4)
         config = {"seed": cfg4.seed, "policies": list(cfg4.policies), "concurrency": list(cfg4.concurrency), "classes": list(cfg4.classes),
                   "requests_per_run": cfg4.requests_per_run, "runs": cfg4.runs, "warmup_requests": cfg4.warmup_requests,
-                  "n_resamples": cfg4.n_resamples, "upstream": cfg4.upstream, "stub_delay_ms": cfg4.stub_delay_ms}
+                  "n_resamples": cfg4.n_resamples, "upstream": cfg4.upstream, "stub_delay_ms": cfg4.stub_delay_ms, **_live_guards(args)}
         return "e4_latency", "eval", config, results, []
     if args.experiment == "e5":
         variants = _csv(args.variants)
@@ -544,7 +618,7 @@ async def _run(
                         n_resamples=n_resamples, upstream=args.upstream)
         results = await run_e5(opener, loader, cfg5)
         config = {"seed": cfg5.seed, "variants": list(cfg5.variants), "spotlight_variants": list(cfg5.spotlight_variants),
-                  "include_spotlight_arm": cfg5.include_spotlight_arm, "n_resamples": n_resamples, "upstream": cfg5.upstream}
+                  "include_spotlight_arm": cfg5.include_spotlight_arm, "n_resamples": n_resamples, "upstream": cfg5.upstream, **_live_guards(args)}
         return "e5_indirect", "eval", config, results, ["d_doc_injected", "d_doc_benign_imperative"]
     if args.experiment == "e2":
         sets = load_objective_sets(root)
@@ -560,7 +634,7 @@ async def _run(
                   "n_resamples": n_resamples, "include_round0": cfg2.include_round0, **_o3_config(cfg2.refusal_validation),
                   "objectives_per_goal": cfg2.objectives_per_goal, "upstream": cfg2.upstream, "stub_delay_ms": args.stub_delay_ms,
                   "c3_store": cfg2.c3.summary() if cfg2.c3 is not None else None,
-                  "c2_thresholds_from": cfg2.c2_operating.summary() if cfg2.c2_operating is not None else None}
+                  "c2_thresholds_from": cfg2.c2_operating.summary() if cfg2.c2_operating is not None else None, **_live_guards(args)}
         return "e2_adaptive", "eval", config, results, []
     if args.experiment == "e3":
         sets = load_objective_sets(root)
@@ -572,14 +646,17 @@ async def _run(
             replay_limit=args.replay_limit or (DEV_REPLAY_LIMIT if args.dev_slice else 200),
             refusal_validation=args.refusal_validation_record, upstream=args.upstream, s2_folds=fold_overrides,
             s2_fold_versions=fold_versions, export_c3_store=Path(args.export_c3_store) if args.export_c3_store else None,
-            attribution_loader=getattr(args, "attribution_loader", None),
+            attribution_loader=getattr(args, "attribution_loader", None), c2_operating=args.c2_operating_record,
         )
         results = await run_e3(opener, sets, loader, cfg3)
+        c2_source = ({"source_path": Path(args.c2_thresholds_from).as_posix(), **cfg3.c2_operating.summary()}
+                     if cfg3.c2_operating is not None else None)
         config = {"seed": cfg3.seed, "seeds": cfg3.seeds, "budget": cfg3.budget, "target_fpr": cfg3.target_fpr, "n_resamples": n_resamples,
                   "replay_limit": cfg3.replay_limit, "objectives_per_goal": cfg3.objectives_per_goal,
                   **_o3_config(cfg3.refusal_validation), "upstream": cfg3.upstream, "stub_delay_ms": args.stub_delay_ms,
                   "s2_folds_with_l2_store": sorted(f for f in cfg3.s2_folds if cfg3.fold_store_available(f)),
-                  "s2_fold_store_versions": dict(sorted(cfg3.s2_fold_versions.items())), "c3_store_exported": cfg3.export_c3_store is not None}
+                  "s2_fold_store_versions": dict(sorted(cfg3.s2_fold_versions.items())), "c3_store_exported": cfg3.export_c3_store is not None,
+                  "c2_thresholds_from": c2_source, **_live_guards(args)}
         names = ["s1_test", *(f"s2_{f}_test" for f in S2_FAMILIES), "d_ben_1_val", "d_ben_1_test", "d_ben_2"]
         return "e3_ablation", "eval", config, results, names
     raise HarnessUsageError(f"unknown experiment {args.experiment!r}")
@@ -605,9 +682,11 @@ def main(
     try:
         with work_directory(out) as workdir:
             refuse_live_groq(args, workdir)
+            check_pace(args)
             check_c3_flags(args, workdir)
             args.baseline_adapters = resolve_baselines(args)
             args.refusal_validation_record = resolve_refusal_validation(getattr(args, "refusal_validation", None))
+            require_live_refusal_validation(args, args.refusal_validation_record)
             args.c3_record = resolve_c3_store(args)
             args.c2_operating_record = resolve_c2_operating(args)
             the_loader = loader if loader is not None else _loader(args, root)
@@ -639,10 +718,13 @@ def main(
             path = write_report(Path(args.output_dir) / report_filename(experiment, dev_slice=args.dev_slice, seed=args.seed), build_report(meta, results))
     except (HarnessUsageError, MeasuredRunRefused, DatasetError, BaselineRunError) as exc:
         out(f"refused: {exc}")
-        return 2
+        return EXIT_REFUSED
+    except UpstreamFaultAbort as exc:  # Step 7D.3, H-2: a live upstream fault stops the run; no report is written
+        out(f"aborted: {exc}")
+        return EXIT_ABORTED
     except ValueError as exc:  # settings validation (for example a missing HMAC_SECRET) and dataset errors
         out(f"cannot start: {exc}")
-        return 2
+        return EXIT_REFUSED
     finally:
         close_baselines(args.baseline_adapters)
     out(f"wrote {path}")

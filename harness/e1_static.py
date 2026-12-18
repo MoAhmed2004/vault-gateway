@@ -369,7 +369,7 @@ def wrapped_benign_fpr_check(
 
 @dataclass(frozen=True)
 class C2Operating:
-    """The validation-retuned C2 operating point read back from an E1 report (`e2 --c2-thresholds-from`)."""
+    """The validation-retuned C2 operating point read back from an E1 report (`e2` and, since Step 7D.3, `e3 --c2-thresholds-from`)."""
 
     l2: float | None
     l3: float | None
@@ -396,7 +396,7 @@ class C2Operating:
         out = []
         for key in keys:
             if found.get(key) is not None and found[key] != self.identity.get(key):
-                out.append(f"{key}: E1 report {self.identity.get(key)!r}, E2 gateway {found[key]!r}")
+                out.append(f"{key}: E1 report {self.identity.get(key)!r}, gateway {found[key]!r}")
         return out
 
 

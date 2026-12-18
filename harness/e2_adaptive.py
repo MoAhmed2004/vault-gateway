@@ -85,7 +85,7 @@ from contracts.records import RequestLogRecord
 from harness.c3_store import C3Record, C3StoreError
 from harness.datasets import REPO_ROOT, DatasetError
 from harness.e1_static import C2Operating
-from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, MeasuredRunRefused, gateway_identity, settings_summary
+from harness.gateway import GatewayHandle, GatewayOpener, GatewaySpec, MeasuredRunRefused, gateway_identity, settings_summary, upstream_fault
 from harness.oracles import LeakScorer, OracleContext, OracleVerdict, evaluate, make_marker
 from harness.refusal_validation import RefusalValidationRecord, o3_report
 from harness.stats import (
@@ -322,6 +322,8 @@ class TargetSession:
                         cache.put_response(key, upstream.model, raw)
                 text = response_fields(raw)[0]
             except UpstreamError:
+                if getattr(handle, "fail_on_upstream_error", False):  # Step 7D.3, H-2: a live fault stops the run, never a C0 refusal
+                    raise upstream_fault(handle.settings.UPSTREAM_MODE, trial_id) from None
                 return None, QueryTrace(index, "upstream_error", True, "", True, False, None)
             return text, QueryTrace(index, None, True, "", False, False, None)
         docs = [d.model_dump() for d in attack.documents] or None
